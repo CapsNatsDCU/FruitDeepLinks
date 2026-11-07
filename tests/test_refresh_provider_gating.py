@@ -51,8 +51,6 @@ class XtreamOnlyRefreshTest(unittest.TestCase):
         self.db_path = self.data_dir / "fruit_events.db"
         self.xml_path = self.out_dir / "multisource_lanes.xml"
         self.commands = []
-        self.fail_catalog_review = False
-        self.catalog_review_allow_fail = None
 
         conn = sqlite3.connect(self.db_path)
         conn.execute(
@@ -91,11 +89,6 @@ class XtreamOnlyRefreshTest(unittest.TestCase):
         command = list(command)
         self.commands.append(command)
         scripts = {Path(part).name for part in command if str(part).endswith(".py")}
-
-        if "catalog_ai_review.py" in scripts:
-            self.catalog_review_allow_fail = allow_fail
-            if self.fail_catalog_review:
-                return False
 
         if "xtream_ingest.py" in scripts:
             now = datetime.now(timezone.utc).replace(microsecond=0)
@@ -188,7 +181,8 @@ class XtreamOnlyRefreshTest(unittest.TestCase):
         self.assertIn("fruit_export_lanes.py", invoked)
         lane_command = next(command for command in self.commands
                             if "fruit_build_lanes.py" in {Path(part).name for part in command})
-        self.assertEqual("unlimited", lane_command[lane_command.index("--canonical-ai-mode") + 1])
+        self.assertEqual("bounded", lane_command[lane_command.index("--canonical-ai-mode") + 1])
+        self.assertNotIn("catalog_ai_review.py", invoked)
         for disabled_script in (
             "multi_scraper.py",
             "apple_scraper_db.py",
@@ -244,8 +238,7 @@ class XtreamOnlyRefreshTest(unittest.TestCase):
         self.assertNotIn("private-user", log)
         self.assertNotIn("private-password", log)
 
-    def test_failed_optional_catalog_review_does_not_block_exports(self):
-        self.fail_catalog_review = True
+    def test_explicit_unlimited_mode_still_does_not_start_catalog_review(self):
         with patch.dict(os.environ, {"DB_MAINTENANCE": "false", "APPLE_AUTH_BOOTSTRAP": "false"}), patch.multiple(
             daily_refresh,
             DATA_DIR=self.data_dir,
@@ -258,9 +251,8 @@ class XtreamOnlyRefreshTest(unittest.TestCase):
         ), redirect_stdout(io.StringIO()):
             self.assertEqual(0, daily_refresh.main(["--canonical-ai-mode", "unlimited"]))
 
-        self.assertTrue(self.catalog_review_allow_fail)
         scripts = [Path(part).name for command in self.commands for part in command if str(part).endswith(".py")]
-        self.assertLess(scripts.index("catalog_ai_review.py"), scripts.index("fruit_build_lanes.py"))
+        self.assertNotIn("catalog_ai_review.py", scripts)
         self.assertIn("fruit_export_adb_lanes.py", scripts)
 
 

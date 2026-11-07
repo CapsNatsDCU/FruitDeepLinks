@@ -393,7 +393,7 @@ SETTINGS_DEFS: Dict[str, tuple] = {
     "local_ai_event_interpretation_strategy": (
         "LOCAL_AI_EVENT_INTERPRETATION_STRATEGY", "str", "deterministic_first",
         "Event Interpretation Strategy",
-        "Deterministic First uses Fruit's sports catalog and source mappings before asking the local AI. AI First asks the local model to interpret weak provider metadata earlier, but all AI results are still validated against Fruit's canonical sports catalog.",
+        "Legacy setting. Refresh now checks provider metadata, deterministic parsing, and catalog matches before asking the local AI.",
     ),
     "app_primary_color": (
         None, "str", "blue",

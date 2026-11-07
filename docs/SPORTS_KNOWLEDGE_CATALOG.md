@@ -18,13 +18,14 @@ tries the next broadcast for the same canonical event before dropping it.
 
 My Sports and catalog GET APIs only read this materialized state. They never
 refresh providers, synchronize canonical events, invoke Local AI, or write the
-database. Manual refreshes use the configured bounded Local AI request budget;
-overnight scheduled refreshes use unlimited eligible cache misses. Local AI is
-optional: `deterministic_first` uses trustworthy provider/catalog evidence
-before asking it, while `ai_first` can interpret weak titles earlier. In both
-modes, its output is untrusted metadata that the local deterministic resolver
-must validate; it cannot create canonical authority, select a stream, or
-schedule a lane.
+database. Manual and scheduled refreshes both use the configured bounded Local
+AI request budget. Local AI is optional and is asked only when provider data,
+deterministic parsing, and catalog matching leave the record unresolved. The
+saved `ai_first` preference is ignored for refresh; it remains readable for
+older installations. AI output is untrusted metadata that the local
+deterministic resolver must validate; it cannot create canonical authority,
+select a stream, or schedule a lane. Sports Catalog AI review is an explicit
+operator action and does not run during refresh.
 
 ## Outside schedule coverage
 

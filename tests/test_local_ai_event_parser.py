@@ -228,7 +228,8 @@ class LocalAIEventParserTests(unittest.TestCase):
         structured = resolve_source_event(self.conn, source="apple", source_event_id="authoritative", data={
             "title": "Capitals at Rangers", "sport_name": "Hockey", "league_name": "NHL", "start_utc": UTC_START,
             "competitors": [{"name": "Washington Capitals", "homeAway": "away"}, {"name": "New York Rangers", "homeAway": "home"}],
-        }, ai_config=CONFIG, ai_requester=lambda *_args: calls.append(True) or interpretation(sport="Baseball", league="MLB"))
+        }, ai_config=LocalAIConfig(True, "http://127.0.0.1:11434/v1", "fruit-local", 1, .8, 3, "ai_first"),
+           ai_requester=lambda *_args: calls.append(True) or interpretation(sport="Baseball", league="MLB"))
         event = self.conn.execute("SELECT s.name sport,l.name league FROM canonical_events ce LEFT JOIN sports s ON s.id=ce.sport_id LEFT JOIN leagues l ON l.id=ce.league_id WHERE ce.id=?", (structured["canonical_event_id"],)).fetchone()
         self.assertEqual([], calls)
         self.assertEqual(("ice_hockey", "NHL"), (event["sport"], event["league"]))
@@ -344,7 +345,7 @@ class LocalAIEventParserTests(unittest.TestCase):
         self.assertEqual("budget_exhausted", two["status"])
         self.assertEqual(1, len(calls))
 
-    def test_interpretation_strategies_keep_the_same_clear_canonical_result(self):
+    def test_ai_first_skips_a_deterministic_catalog_match(self):
         known = resolve_source_event(self.conn, source="apple", source_event_id="known", data={
             "sport_name": "Hockey", "league_name": "NHL", "start_utc": UTC_START,
             "competitors": [{"name": "Washington Capitals", "homeAway": "away"}, {"name": "New York Rangers", "homeAway": "home"}],
@@ -364,20 +365,21 @@ class LocalAIEventParserTests(unittest.TestCase):
         self.assertEqual([], deterministic_calls)
         self.assertEqual(known["canonical_event_id"], deterministic["canonical_event_id"])
         self.assertEqual(known["canonical_event_id"], ai_mode["canonical_event_id"])
-        self.assertEqual(1, len(ai_first_calls))
-        self.assertLessEqual(len(ai_first_calls[0]["canonical_candidates"]), 8)
-        self.assertIn("Washington Capitals", ai_first_calls[0]["canonical_candidates"][0]["participants"])
+        self.assertEqual([], ai_first_calls)
+        self.assertEqual("not_needed", ai_mode["local_ai"]["status"])
 
-    def test_ai_first_unavailable_falls_back_to_deterministic_catalog_match(self):
+    def test_ai_first_does_not_contact_model_for_a_deterministic_match(self):
         known = resolve_source_event(self.conn, source="apple", source_event_id="known-fallback", data={
             "sport_name": "Hockey", "league_name": "NHL", "start_utc": UTC_START,
             "competitors": [{"name": "Washington Capitals", "homeAway": "away"}, {"name": "New York Rangers", "homeAway": "home"}],
         })
         ai_first = LocalAIConfig(True, "http://127.0.0.1:11434/v1", "fruit-local", 1, .8, 3, "ai_first")
+        requests = []
         resolved = resolve_source_event(self.conn, source="xtream", source_event_id="ai-unavailable", data={
             "title": "Washington Capitals at New York Rangers", "sport_name": "Hockey", "league_name": "NHL", "start_utc": UTC_START,
-        }, ai_config=ai_first, ai_requester=lambda *_args: (_ for _ in ()).throw(RuntimeError("offline")))
-        self.assertEqual("transport_failure", resolved["local_ai"]["status"])
+        }, ai_config=ai_first, ai_requester=lambda *_args: requests.append(True) or (_ for _ in ()).throw(RuntimeError("offline")))
+        self.assertEqual([], requests)
+        self.assertEqual("not_needed", resolved["local_ai"]["status"])
         self.assertEqual(known["canonical_event_id"], resolved["canonical_event_id"])
 
 

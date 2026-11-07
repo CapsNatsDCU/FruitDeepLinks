@@ -495,11 +495,10 @@ def main(argv=None):
         action="store_true",
         help="Force Apple TV import even if database hasn't changed (used with --skip-scrape).",
     )
-    # This script is the cron/overnight entrypoint.  The interactive server
-    # explicitly supplies ``bounded`` for manual refreshes, while a direct
-    # scheduled invocation must drain eligible cache misses over time.
-    parser.add_argument("--canonical-ai-mode", choices=("disabled", "bounded", "unlimited"), default="unlimited",
-                        help="Local-AI budget for refresh-time canonical synchronization (overnight default: unlimited).")
+    # A direct scheduled invocation needs the same model-request limit as an
+    # interactive refresh. Unresolved records can be retried on later runs.
+    parser.add_argument("--canonical-ai-mode", choices=("disabled", "bounded", "unlimited"), default="bounded",
+                        help="Local-AI budget for refresh-time canonical synchronization (default: bounded).")
     args = parser.parse_args(argv)
 
     print(f"FruitDeepLinks version: {get_version()}")
@@ -1158,15 +1157,6 @@ def main(argv=None):
             "python3", "sports_schedule_audit.py", "--db", str(DB_PATH),
             "--days", "14", "--due-hours", "72",
         ], allow_fail=True)
-
-    # Overnight refreshes deliberately let catalog AI drain its entire review
-    # backlog. It only queues proposals; applying them is always an explicit
-    # catalog-workbench action. A review failure must not prevent lane building
-    # and exports, but run_step still records it as a non-fatal failure.
-    if args.canonical_ai_mode == "unlimited":
-        run_step("8d", total_steps, "Queuing AI Sports Catalog recommendations", [
-            "python3", "catalog_ai_review.py", "--db", str(DB_PATH), "--source", "scheduled",
-        ], allow_fail=True, env={"FDL_REFRESH_PROGRESS": "1"})
 
 # Step 9: Build virtual lanes (Channels-style direct lanes)
     # num_lanes is a known settings key, so this resolves DB -> FRUIT_LANES env -> default (50).

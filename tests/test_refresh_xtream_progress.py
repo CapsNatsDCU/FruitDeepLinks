@@ -2,6 +2,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
 
@@ -40,6 +41,17 @@ class RefreshXtreamProgressTest(unittest.TestCase):
             "streams_fetched": 123, "events_recognized": 7,
             "skipped_placeholder": 2, "detail": "Imported",
         })
+
+    def test_scheduled_refresh_uses_bounded_event_ai(self):
+        with patch("server.refresh.installation_active", return_value=False), \
+             patch("server.refresh.subprocess.Popen") as popen:
+            process = popen.return_value
+            process.stdout = []
+            process.returncode = 0
+            refresh.run_refresh(source="auto")
+
+        command = popen.call_args.args[0]
+        self.assertEqual("bounded", command[command.index("--canonical-ai-mode") + 1])
 
     def test_tracks_event_resolution_and_catalog_review_as_distinct_phases(self):
         refresh._consume_progress_marker(self.marker(

@@ -966,9 +966,8 @@ def resolve_source_event(conn: sqlite3.Connection, *, source: str, source_event_
         independent_sport=independent_sport,
         independent_league=independent_league,
     )
-    # A deterministic accept is authoritative.  So are explicit non-live
-    # markers such as pregame/no-event: AI may add useful associations but may
-    # not downgrade, relabel, or schedule them.
+    # A deterministic accept is authoritative. So are explicit non-live
+    # markers such as pregame/no-event; neither needs a model request.
     deterministic_authoritative = bool(
         deterministic_validation["scheduling_eligible"] or
         (deterministic_validation["program_type"] != "unknown" and
@@ -986,25 +985,22 @@ def resolve_source_event(conn: sqlite3.Connection, *, source: str, source_event_
         # Keep deterministic parsing/catalog resolution intact while making a
         # refresh context incapable of opening a model connection.
         active_ai_config = replace(active_ai_config, enabled=False)
-    strategy = getattr(active_ai_config, "interpretation_strategy", "deterministic_first")
-    if strategy not in {"deterministic_first", "ai_first"}:
-        strategy = "deterministic_first"
     # Never let an AI reinterpret complete structured metadata or an explicit
     # manual mapping.  It is only an optional parser for incomplete/weak text.
     strong_structured_identity = bool(sport and league and len(structured_participants) >= 2)
     potential_sports_record = bool(sport or league or participants) or is_sports_discovery_candidate(
         title=title_text, description=description_text, category=category_text)
-    # Deterministic First makes its normal catalog match before asking AI.
-    # AI First only changes ordering for weak records; source/manual mappings
-    # and authoritative provider metadata always retain their precedence.
+    # Check the existing catalog before AI, even for legacy AI First settings. A model is
+    # useful only when provider data, deterministic parsing, and catalog
+    # matching have not supplied a complete answer.
     pre_match = (None, 0.0, {})
-    if not prior_is_current and strategy == "deterministic_first":
+    if not prior_is_current:
         pre_match = _existing_canonical_match(conn, sport=sport, league=league, participants=participants,
                                                event_type=event_type, start_text=start_text)
     should_ask_ai = (potential_sports_record and not strong_structured_identity
-                     and not (strategy == "deterministic_first" and deterministic_authoritative)
+                     and not deterministic_authoritative
                      and not (prior and prior[1] == "manual_override")
-                     and (strategy == "ai_first" or not pre_match[0]))
+                     and not pre_match[0])
     if should_ask_ai:
         try:
             from local_ai_event_parser import enrich, request_openai_compatible
@@ -1263,8 +1259,8 @@ def sync_legacy_events(conn: sqlite3.Connection, *, ai_mode: str = "bounded",
     """Incrementally materialize canonical records during refresh/import only.
 
     ``unlimited`` is represented by a ``None`` budget, never a fabricated
-    giant integer.  The caller selects the context: scheduled refreshes use
-    unlimited, manual refreshes bounded, and export/apply-only jobs disabled.
+    giant integer. Normal scheduled and manual refreshes use the configured
+    bounded budget; export/apply-only jobs disable model requests.
     """
     if ai_mode not in {"disabled", "bounded", "unlimited"}:
         raise ValueError("ai_mode must be disabled, bounded, or unlimited")

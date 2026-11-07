@@ -237,9 +237,8 @@ def run_refresh(skip_scrape: bool = False, source: str = "manual") -> None:
     outcome = "error"
     try:
         cmd = ["python3", "-u", str(cfg.BIN_DIR / "daily_refresh.py")]
-        # Scheduled work can clear the entire eligible cache-miss backlog;
-        # interactive refreshes retain the configured bounded budget.
-        cmd.extend(["--canonical-ai-mode", "unlimited" if source == "auto" else "bounded"])
+        # Both scheduled and manual refreshes obey the configured model budget.
+        cmd.extend(["--canonical-ai-mode", "bounded"])
         if skip_scrape:
             cmd.append("--skip-scrape")
 
