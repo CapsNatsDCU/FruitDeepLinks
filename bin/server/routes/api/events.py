@@ -8,13 +8,16 @@ Routes:
   GET /api/events/<event_id>
 """
 
+import os
 import sqlite3
+from datetime import datetime, timedelta, timezone
 
 from flask import Blueprint, jsonify, request
 
 from db.connection import db_exists, get_conn
 from server.logging_setup import log
 from server.utils import db_has_column, parse_int_arg, pretty_json, row_to_dict
+from manual_lane_overrides import ensure_schema as ensure_manual_lane_schema
 
 bp = Blueprint("events_api", __name__)
 
@@ -210,6 +213,15 @@ def api_event_detail(event_id):
                 return jsonify({"ok": False, "error": "Event not found"}), 404
             event = row_to_dict(event_row)
             event["programming_name"] = programming_name(event)
+            override_table = cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='manual_lane_overrides'").fetchone()
+            manual_force = bool(override_table and cur.execute(
+                "SELECT 1 FROM manual_lane_overrides WHERE event_id=?", (event_id,)
+            ).fetchone())
+            lane_table = cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lane_events'").fetchone()
+            lane_row = cur.execute(
+                "SELECT lane_id FROM lane_events WHERE event_id=? AND COALESCE(is_placeholder,0)=0 AND datetime(end_utc)>datetime('now') ORDER BY start_utc LIMIT 1",
+                (event_id,),
+            ).fetchone() if lane_table else None
             xtream_only = _is_xtream_only(conn)
             if xtream_only:
                 eligible = cur.execute(
@@ -284,7 +296,49 @@ def api_event_detail(event_id):
         "is_live_now": is_live_now,
         "pretty_json_fields": pretty_json_fields,
         "best": best,
+        "manual_force": manual_force,
+        "lane_id": int(lane_row[0]) if lane_row else None,
     })
+
+
+@bp.route("/api/manual-lane-overrides/<path:event_id>", methods=["POST", "DELETE"])
+def api_manual_lane_override(event_id):
+    """Save an operator decision and rebuild lane/guide exports without scraping."""
+    if not db_exists():
+        return jsonify({"ok": False, "error": "Database not found"}), 404
+    from server.refresh import refresh_status, start_apply_filters_thread
+    from update_protocol import installation_active
+    if refresh_status["running"] or installation_active():
+        return jsonify({"ok": False, "error": "A refresh or app update is running. Try again when it finishes."}), 409
+    try:
+        with get_conn() as conn:
+            row = conn.execute("SELECT start_utc,end_utc FROM events WHERE id=?", (event_id,)).fetchone()
+            if not row:
+                return jsonify({"ok": False, "error": "Event not found"}), 404
+            if request.method == "POST":
+                from sports_metadata import utc_instant
+                start, end = utc_instant(row[0]), utc_instant(row[1])
+                now = datetime.now(timezone.utc)
+                days_ahead = int(os.getenv("FRUIT_DAYS_AHEAD") or os.getenv("PEACOCK_DAYS_AHEAD") or 7)
+                if not start or not end or end <= now or start > now + timedelta(days=days_ahead):
+                    return jsonify({"ok": False, "error": "Event must be live or within the lane planning window, with a valid end time."}), 400
+                playable_clause = "AND LOWER(COALESCE(provider,''))='xtream' AND COALESCE(TRIM(stream_id),'')!=''" if _is_xtream_only(conn) else ""
+                playable = conn.execute(
+                    f"SELECT 1 FROM playables WHERE event_id=? {playable_clause} LIMIT 1", (event_id,)
+                ).fetchone()
+                if not playable:
+                    return jsonify({"ok": False, "error": "This event has no playable source for the current mode."}), 400
+            ensure_manual_lane_schema(conn)
+            if request.method == "POST":
+                conn.execute("INSERT OR IGNORE INTO manual_lane_overrides(event_id) VALUES (?)", (event_id,))
+            else:
+                conn.execute("DELETE FROM manual_lane_overrides WHERE event_id=?", (event_id,))
+            conn.commit()
+        start_apply_filters_thread()
+    except Exception as exc:
+        log(f"Manual lane override failed for {event_id}: {exc}", "ERROR")
+        return jsonify({"ok": False, "error": "Could not update the lane override."}), 500
+    return jsonify({"ok": True, "manual_force": request.method == "POST", "rebuild": "started"}), 202
 
 
 # ---- Private helpers ----

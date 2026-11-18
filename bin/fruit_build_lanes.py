@@ -24,6 +24,7 @@ except ImportError:
         return fallback
 
 from xtream_mode import is_xtream_only
+from manual_lane_overrides import forced_event_ids
 
 
 def _get_int_env(names, default):
@@ -86,6 +87,7 @@ class Event:
     sports_priority: int = 0
     sports_rule: str = "NORMAL"
     legacy_event_ids: Tuple[str, ...] = ()
+    manual_force: bool = False
 
 
 def ms_to_dt(ts_ms: int) -> datetime:
@@ -172,6 +174,7 @@ def load_future_events(conn: sqlite3.Connection, days_ahead: int, *, canonical_a
     max_event_minutes = int(get_setting(conn, "max_event_minutes", 0) or 0)
     
     cur = conn.cursor()
+    forced_ids = forced_event_ids(conn)
     
     # CRITICAL FIX: Include genres_json and classification_json for filtering
     xtream_only = is_xtream_only(conn)
@@ -193,7 +196,7 @@ def load_future_events(conn: sqlite3.Connection, days_ahead: int, *, canonical_a
         SELECT id, pvid, slug, title, channel_name, start_utc, end_utc, 
                raw_attributes_json, genres_json, classification_json
         FROM events 
-        WHERE pvid IS NOT NULL 
+        WHERE (pvid IS NOT NULL OR id IN (SELECT event_id FROM manual_lane_overrides))
           AND start_utc IS NOT NULL
           AND end_utc IS NOT NULL
           {event_source_sql}
@@ -206,8 +209,9 @@ def load_future_events(conn: sqlite3.Connection, days_ahead: int, *, canonical_a
     for row in cur.fetchall():
         (event_id, pvid, slug, title, channel_name, start_utc, end_utc, 
          raw_json, genres_json, classification_json) = row
+        manual_force = event_id in forced_ids
         
-        if channel_name in FAKE_CHANNELS:
+        if channel_name in FAKE_CHANNELS and not manual_force:
             continue
 
         # Preserve raw legacy filters only until a canonical identity can make
@@ -293,48 +297,52 @@ def load_future_events(conn: sqlite3.Connection, days_ahead: int, *, canonical_a
                     if candidate_metadata.get("scheduling_eligible", False) or no_interpretation:
                         mapping, canonical_metadata = candidate, candidate_metadata
                         break
-                if mapping is None:
+                if mapping is None and not manual_force:
                     filtered_count += 1
                     continue
-                canonical_event_id = mapping[0]
+                if mapping is not None:
+                    canonical_event_id = mapping[0]
                 # Raw providers and local AI may associate a sport/team with a
                 # source, but lanes only receive a deterministic accepted
                 # canonical event.  This is intentionally before rules: an
                 # ALWAYS_SCHEDULE rule cannot authorize unsafe interpretation.
-                rule = applicable_rule(conn, canonical_event_id)
+                rule = applicable_rule(conn, canonical_event_id) if canonical_event_id else {}
                 sports_priority = int(rule.get("priority", 0))
                 sports_rule = rule.get("policy", "NORMAL")
-                if sports_rule == "IGNORE":
+                if sports_rule == "IGNORE" and not manual_force:
                     filtered_count += 1
                     continue
                 try:
                     from catalog_workbench import effective_visibility, entity_state
-                    visibility_type = "league" if mapping[3] else "sport"
-                    visibility_id = str(mapping[3] or mapping[2] or "")
+                    visibility_type = "league" if mapping and mapping[3] else "sport"
+                    visibility_id = str((mapping[3] or mapping[2]) if mapping else "")
                     visibility = effective_visibility(conn, visibility_type, visibility_id) if visibility_id else {"visibility": "normal", "source": "default"}
-                    if visibility["visibility"] in {"hidden", "archived"}:
+                    if visibility["visibility"] in {"hidden", "archived"} and not manual_force:
                         filtered_count += 1
                         continue
                     # An explicit canonical preference wins over old raw-name
                     # filters. Until migration, unmatched/default identities
                     # retain the legacy exclusion for compatibility.
-                    if legacy_filtered and visibility["source"] == "default":
+                    if legacy_filtered and visibility["source"] == "default" and not manual_force:
                         filtered_count += 1
                         continue
                 except Exception:
                     # A pre-migration/read-only database retains its historic
                     # raw filter behavior rather than risking unexpected lanes.
-                    if legacy_filtered:
+                    if legacy_filtered and not manual_force:
                         filtered_count += 1
                         continue
-        elif legacy_filtered:
+        elif legacy_filtered and not manual_force:
             filtered_count += 1
             continue
 
         end_padded = end_dt + timedelta(minutes=PADDING_MINUTES)
+        if manual_force:
+            sports_priority = max(sports_priority, 1000000000)
+            sports_rule = "MANUAL_FORCE"
         events.append(
             Event(event_id, pvid, slug, title, channel_name, start_dt, end_padded,
-                  canonical_event_id, sports_priority, sports_rule)
+                  canonical_event_id, sports_priority, sports_rule, manual_force=manual_force)
         )
 
     # A canonical event is one scheduling candidate even when Apple, Xtream,
@@ -347,20 +355,20 @@ def load_future_events(conn: sqlite3.Connection, days_ahead: int, *, canonical_a
          if event.canonical_event_id else ungrouped.append(event))
     canonical_events: List[Event] = []
     for canonical_id, rows in grouped.items():
-        rows.sort(key=lambda item: (item.start, item.event_id))
+        rows.sort(key=lambda item: (not item.manual_force, item.start, item.event_id))
         representative = rows[0]
         canonical_events.append(Event(
             representative.event_id, representative.pvid, representative.slug,
             representative.title, representative.channel_name,
             min(item.start for item in rows), max(item.end_padded for item in rows),
             canonical_id, representative.sports_priority, representative.sports_rule,
-            tuple(item.event_id for item in rows),
+            tuple(item.event_id for item in rows), any(item.manual_force for item in rows),
         ))
     for event in ungrouped:
         canonical_events.append(Event(
             event.event_id, event.pvid, event.slug, event.title, event.channel_name,
             event.start, event.end_padded, None, event.sports_priority, event.sports_rule,
-            (event.event_id,),
+            (event.event_id,), event.manual_force,
         ))
     # Chronology is inviolable.  Priority is used only between overlapping
     # candidates by the allocator below, never to move next week's game ahead
@@ -523,9 +531,9 @@ def build_lanes_with_placeholders(
             for legacy_id in ev.legacy_event_ids or (ev.event_id,):
                 try:
                     choices = get_filtered_playables(
-                        conn, legacy_id, enabled_services,
+                        conn, legacy_id, [] if ev.manual_force else enabled_services,
                         priority_map=priority_map, amazon_penalty=amazon_penalty,
-                        language_preference=language_preference,
+                        language_preference="both" if ev.manual_force else language_preference,
                         prefer_favorite_team_broadcaster=prefer_favorite_team_broadcaster,
                         favorite_teams=favorite_teams,
                     )
@@ -545,7 +553,7 @@ def build_lanes_with_placeholders(
         filtered_out = 0
         for ev in events:
             best = playable_cache.get(ev.event_id, [])
-            if enabled_services and not best:
+            if enabled_services and not best and not ev.manual_force:
                 filtered_out += 1
                 continue
             filtered_events.append(ev)
@@ -651,7 +659,26 @@ def build_lanes_with_placeholders(
     # candidates and valid lanes; provider filtering and playable ranking still
     # decide whether the game can be scheduled and which feed it uses.
     previous_assignments = previous_assignments or {}
+    failed_manual_forces = set()
+    for ev in sorted((item for item in events if item.manual_force),
+                     key=lambda item: (item.start, item.event_id)):
+        preferred = next((previous_assignments[source_id]
+                          for source_id in (ev.event_id, *ev.legacy_event_ids)
+                          if source_id in previous_assignments), None)
+        choices = ([preferred - 1] if preferred and 1 <= preferred <= lane_count else []) + list(range(lane_count))
+        lane = next((index for index in choices if _lane_is_free(index, ev)), None)
+        best = _select_playable(ev)
+        if lane is None or not best:
+            failed_manual_forces.add(ev.event_id)
+            continue
+        lane_events[lane].append(ev)
+        scheduled.append((ev, lane, best))
+        selected_playables[ev.event_id] = best
+        pinned_lanes[ev.event_id] = lane + 1
+
     for ev in events:
+        if ev.manual_force:
+            continue
         previous_lane = next((previous_assignments[source_id]
                               for source_id in (ev.event_id, *ev.legacy_event_ids)
                               if source_id in previous_assignments), None)
@@ -669,6 +696,9 @@ def build_lanes_with_placeholders(
         pinned_lanes[ev.event_id] = previous_lane
 
     for ev in events:
+        if ev.event_id in failed_manual_forces:
+            dropped.append(ev)
+            continue
         if ev.event_id in pinned_lanes:
             if ev.canonical_event_id:
                 best = selected_playables[ev.event_id]

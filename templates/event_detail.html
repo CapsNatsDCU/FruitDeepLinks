@@ -40,6 +40,17 @@ pre { background:var(--bg-inset); border:1px solid var(--border); border-radius:
   <div id="nameStatus" class="small" style="margin-top:8px"></div>
 </div>
 
+<div class="card" style="margin-bottom:16px">
+  <h2>Fruit lanes</h2>
+  <div class="small" style="margin-bottom:8px">Force this event into the lane guide when game recognition misses it. This saves your choice for later refreshes and rebuilds the guide and exports now. A playable source is required; if lanes are full, an overlapping scheduled event may be displaced.</div>
+  <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+    <button id="forceLaneButton" class="btn" onclick="setManualLaneOverride(true)">Force onto fruit lanes</button>
+    <button id="removeLaneButton" class="btn btn-secondary" onclick="setManualLaneOverride(false)" hidden>Remove force</button>
+    <span id="laneState" class="small"></span>
+  </div>
+  <div id="laneStatus" class="small" role="status" style="margin-top:8px"></div>
+</div>
+
 <div class="grid">
   <div class="card" style="grid-column:1/-1">
     <h2>Playables</h2>
@@ -111,6 +122,11 @@ async function loadDetail() {
 
   const e = data.event || {};
   const playables = data.playables || [];
+  document.getElementById("forceLaneButton").hidden = !!data.manual_force;
+  document.getElementById("removeLaneButton").hidden = !data.manual_force;
+  document.getElementById("laneState").textContent = data.lane_id
+    ? `Scheduled on Fruit Lane ${data.lane_id}${data.manual_force ? " · forced" : ""}`
+    : (data.manual_force ? "Force saved · not currently scheduled" : "Not currently on a fruit lane");
   document.getElementById("normalizedName").value = e.normalized_name || "";
 
   const badges = [];
@@ -293,6 +309,48 @@ async function saveNormalizedName() {
 function clearNormalizedName() {
   document.getElementById("normalizedName").value = "";
   saveNormalizedName();
+}
+
+async function setManualLaneOverride(force) {
+  const status = document.getElementById("laneStatus");
+  const buttons = [document.getElementById("forceLaneButton"), document.getElementById("removeLaneButton")];
+  buttons.forEach(button => button.disabled = true);
+  status.style.color = "var(--text-muted)";
+  status.textContent = "Saving choice…";
+  try {
+    const before = await (await fetch("/api/status")).json();
+    const response = await fetch("/api/manual-lane-overrides/" + encodeURIComponent(getEventId()), {
+      method: force ? "POST" : "DELETE"
+    });
+    const result = await response.json();
+    if (!response.ok || !result.ok) throw new Error(result.error || "Could not save choice");
+    status.textContent = "Rebuilding fruit lanes and guide exports…";
+    let sawRun = false;
+    let finished = false;
+    for (let attempt = 0; attempt < 180; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 1500));
+      const state = (await (await fetch("/api/status")).json()).refresh || {};
+      sawRun ||= !!state.running;
+      if (!state.running && (sawRun || state.last_run !== before.refresh?.last_run)) {
+        if (state.last_status !== "success") throw new Error("Lane rebuild failed. Check refresh logs.");
+        finished = true;
+        break;
+      }
+    }
+    if (!finished) throw new Error("Lane rebuild is still running. Check the refresh status.");
+    await loadDetail();
+    if (force && !lastJson?.lane_id) {
+      throw new Error("Force saved, but the event could not be placed. Check lane capacity and playable availability.");
+    }
+    status.style.color = "var(--success)";
+    status.textContent = force ? `Scheduled on Fruit Lane ${lastJson.lane_id}. Guide exports updated.` : "Force removed. Guide exports updated.";
+  } catch (error) {
+    status.style.color = "var(--danger)";
+    status.textContent = error.message || "Lane update failed";
+    await loadDetail().catch(() => {});
+  } finally {
+    buttons.forEach(button => button.disabled = false);
+  }
 }
 
 async function copyJson() {
