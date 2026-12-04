@@ -21,6 +21,8 @@ from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Optional
 
 from team_identity import clean_team_name
+from provider_titles import numbered_listing
+import premier_league
 
 
 UTC = timezone.utc
@@ -358,7 +360,22 @@ def canonical_display_name(participants: list[dict[str, Any]], fallback: Any) ->
     return " vs ".join(names) if len(names) == 2 else (" ".join(str(fallback or "").split()) or None)
 
 
-def _source_input_fingerprint(data: Mapping[str, Any], raw: Mapping[str, Any]) -> str:
+def _official_fixture(conn, source, event_id, data, raw):
+    title = str(data.get("title") or "")
+    if source != "xtream" or "peacock" not in title.casefold():
+        return None
+    _, description, category = _metadata_text(data, raw)
+    claim = (data.get("program_type") or data.get("event_type") or raw.get("program_type")
+             or raw.get("event_type") or raw.get("eventType") or "event")
+    kind, _ = _infer_program_type(title, description, claim, sport="soccer")
+    if kind != "live_game" or _team_feed(title, category, []):
+        return None
+    start = utc_instant(data.get("start_utc") or data.get("start_ms") or data.get("start_time") or raw.get("start_utc"),
+                        source_timezone=data.get("source_timezone"))
+    return premier_league.peacock_fixture(conn, title, start, event_id)
+
+
+def _source_input_fingerprint(data: Mapping[str, Any], raw: Mapping[str, Any], fixture=None) -> str:
     """Fingerprint resolution-relevant source data to avoid stale mappings.
 
     A manual mapping remains authoritative, but an automatically inferred
@@ -379,12 +396,22 @@ def _source_input_fingerprint(data: Mapping[str, Any], raw: Mapping[str, Any]) -
         "venue": data.get("venue"), "status": data.get("status"),
         "raw": raw,
     }
+    if fixture:
+        material["premier_league_fixture"] = fixture
     title = str(data.get("title") or "")
+    listing = numbered_listing(title)
+    if listing and listing.sports_fixture():
+        material["numbered_fixture_version"] = 1
     if (title.lstrip().upper().startswith("NEXT |") and
             re.search(r"\|\s*US:\s*NBA PASS PPV\s+\d{1,3}\s*$", title, re.IGNORECASE)):
         # Re-resolve prior NBA Pass observations after correcting the
         # provider's home-first matchup order, even from cached event rows.
         material["title_parser_version"] = "nba-pass-home-first-v2"
+    if (("|" in title and re.search(r"\s(?:at|vs\.?|v\.?|x|@)\s", title, re.IGNORECASE))
+            or re.search(r"\b\d{1,2}/\d{1,2}\b|\b\d{1,2}\s*(?:am|pm)\b", title, re.IGNORECASE)):
+        # Revisit cached source rows affected by pipe-segment selection and
+        # date/clock cleanup without re-resolving the entire historical DB.
+        material["matchup_title_parser_version"] = "pipe-date-v1"
     encoded = json.dumps(material, sort_keys=True, default=str, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
@@ -402,6 +429,7 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         # In-memory and read-only compatibility databases may not support WAL;
         # the additive schema below remains useful there.
         pass
+    premier_league.ensure_fixture_schema(conn)
     conn.executescript("""
     CREATE TABLE IF NOT EXISTS sports (
       id TEXT PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE,
@@ -623,6 +651,13 @@ def _clean_participants(participants: Iterable[Mapping[str, Any]]) -> list[dict[
 def _title_participants(title: Any) -> list[dict[str, Any]]:
     """Conservative fallback for provider names that omit competitor objects."""
     text = str(title or "").strip()
+    listing = numbered_listing(text)
+    matchup = listing.sports_fixture() if listing else None
+    if matchup:
+        left, separator, right = matchup
+        roles = ("away", "home") if separator in {"at", "@"} else ("participant", "participant")
+        return [{"name": clean_team_name(name), "role": role}
+                for name, role in zip((left, right), roles)]
     peacock_fixture = bool(re.match(r"^US\s*\(Peacock\s+\d{1,3}\)\s*\|", text, re.IGNORECASE))
     espn_hockey_fixture = bool(re.match(
         r"^US\s*\(ESPN\+\s+\d{1,3}\)\s*\|\s*Hockey\s*:", text, re.IGNORECASE))
@@ -643,20 +678,28 @@ def _title_participants(title: Any) -> list[dict[str, Any]]:
     if re.match(r"^\(Apple\)\s+\(MLS\)\s+\d{1,3}\s*\|", text, re.IGNORECASE):
         text = re.sub(r"\s+\(20\d{2}-\d{2}-\d{2}\s+\d{1,2}:\d{2}:\d{2}\)\s*$", "", text)
         text = re.sub(r"\s+\((?:Spanish|French)\)\s*$", "", text, flags=re.IGNORECASE)
-    nba_pass_segments = [segment.strip() for segment in text.split("|")]
-    nba_pass_fixture = bool(
-        len(nba_pass_segments) == 5
-        and nba_pass_segments[0].casefold() == "next"
-        and re.fullmatch(r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+\d{1,2}\s+"
-                         r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+"
-                         r"(?:[01]?\d|2[0-3]):[0-5]\d\s+(?:EDT|EST)\s+\(US\)",
-                         nba_pass_segments[2], re.IGNORECASE)
-        and nba_pass_segments[3].casefold() == "8k exclusive"
-        and re.fullmatch(r"US:\s*NBA PASS PPV\s+\d{1,3}", nba_pass_segments[4], re.IGNORECASE)
+    nba_pass_fixture = listing is not None and listing.broadcaster.casefold() == "nba pass"
+    if "|" in text and text.partition("|")[0].strip().casefold() == "next" and not nba_pass_fixture:
+        # The known NBA PASS wrapper reverses home/away. An unrecognized
+        # NEXT wrapper cannot inherit that provider-specific interpretation.
+        return []
+    # Provider titles may append a clock or feed label after the fixture.
+    # Accept only one matchup-bearing pipe segment; multiple fixtures in one
+    # title are ambiguous and must not become a single scheduled game.
+    if nba_pass_fixture:
+        text = listing.programme
+    elif "|" in text:
+        matchup_segments = [segment.strip() for segment in text.split("|")
+                            if re.search(r"\s(?:at|vs\.?|v\.?|x|@)\s", segment, re.IGNORECASE)]
+        if len(matchup_segments) != 1:
+            return []
+        text = matchup_segments[0]
+    # Strip only observed leading date/slot wrappers, never an arbitrary
+    # number or an unrecognized suffix that could belong to another event.
+    text = re.sub(
+        r"^(?:\d{1,2}\s*-\s*)?(?:\d{1,2}/\d{1,2}(?:/\d{2,4})?|20\d{2}-\d{2}-\d{2})"
+        r"\s+\d{1,2}(?::\d{2})?\s*(?:AM|PM)?\s+", "", text, flags=re.IGNORECASE,
     )
-    # A provider prefix/date may precede the actual fixture; use the final
-    # pipe segment to avoid treating a category label as a team.
-    text = nba_pass_segments[1] if nba_pass_fixture else text.rsplit("|", 1)[-1].strip()
     if peacock_fixture or espn_hockey_fixture:
         text = re.sub(r"\s+\(20\d{2}-\d{2}-\d{2}\s+\d{1,2}:\d{2}:\d{2}\)\s*$", "", text)
     if espn_hockey_fixture:
@@ -805,7 +848,8 @@ def resolve_source_event(conn: sqlite3.Connection, *, source: str, source_event_
     # abort a refresh-time canonical sync.
     if not isinstance(raw, Mapping):
         raw = {}
-    source_fingerprint = _source_input_fingerprint(data, raw)
+    fixture = _official_fixture(conn, source, source_event_id, data, raw)
+    source_fingerprint = _source_input_fingerprint(data, raw, fixture)
     prior_evidence = _json(prior[2]) if prior else {}
     context_fingerprint = resolution_context_fingerprint or _resolution_context_fingerprint(conn, "direct")
     prior_is_current = bool(prior and (prior[1] == "manual_override" or (
@@ -906,6 +950,19 @@ def resolve_source_event(conn: sqlite3.Connection, *, source: str, source_event_
     league, league_sport = normalize_league(league, sport=sport)
     sport = normalize_sport(sport, league=league) or league_sport
     structured_participants = _clean_participants(_participants(data)) or _clean_participants(_participants(raw))
+    if fixture:
+        observed = {premier_league.club_identity(p["name"]) for p in structured_participants}
+        official = {premier_league.club_identity(name) for name in (fixture.home, fixture.away)}
+        if ((prior and prior[1] == "manual_override") or category_conflicts
+                or any(value and value != "soccer" for value in (sport, mapped_category_sport))
+                or any(value and value.casefold() not in premier_league.LEAGUE_LABELS
+                       for value in (league, mapped_category_league))
+                or (observed and observed != official)):
+            fixture = None
+        else:
+            sport, league = "soccer", premier_league.LEAGUE
+            structured_participants = [{"name": fixture.away, "role": "away"},
+                                       {"name": fixture.home, "role": "home"}]
     # A title match is useful deterministic input, but is not authoritative
     # provider metadata.  A valid local-AI interpretation may clarify a
     # provider-prefixed title before the normal resolver sees it.
@@ -917,11 +974,45 @@ def resolve_source_event(conn: sqlite3.Connection, *, source: str, source_event_
     prior_independent_sport = False
     prior_independent_league = False
     ai_sport_hint, ai_league_hint = sport or category_sport, league or category_league
+    safe_prior_mirror = False
+    if (prior and not participants and not structured_participants and not prior_context_invalidated
+            and not prior_evidence.get("premier_league_fixture")):
+        # A sparse legacy events row can follow a richer provider observation
+        # for the same source ID. Keep its verified matchup only when the
+        # fixture time is unchanged and this row supplies no contrary identity
+        # or explicit non-game program type. Reused IPTV IDs with new start
+        # times must be resolved afresh.
+        old = conn.execute(
+            "SELECT ce.start_utc,ce.event_type,ce.metadata_json,s.name,l.name,ce.status "
+            "FROM canonical_events ce LEFT JOIN sports s ON s.id=ce.sport_id "
+            "LEFT JOIN leagues l ON l.id=ce.league_id WHERE ce.id=?", (prior[0],)
+        ).fetchone()
+        current_start = utc_instant(data.get("start_utc") or data.get("start_ms") or
+                                    data.get("start_time") or raw.get("start_utc"),
+                                    source_timezone=data.get("source_timezone"))
+        old_metadata = _json(old[2]) if old else {}
+        prior_participant_count = (conn.execute(
+            "SELECT COUNT(DISTINCT display_name) FROM canonical_event_participants WHERE event_id=?",
+            (prior[0],)
+        ).fetchone()[0] if old else 0)
+        observed_claim = (data.get("program_type") or data.get("event_type") or
+                          raw.get("program_type") or raw.get("event_type") or raw.get("eventType") or "event")
+        observed_type, _ = _infer_program_type(title_text, description_text, observed_claim, sport=sport)
+        safe_prior_mirror = bool(
+            old and current_start and utc_instant(old[0]) == current_start and
+            old[1] == "live_game" and old[5] != "superseded" and
+            isinstance(old_metadata, Mapping) and old_metadata.get("scheduling_eligible") is True and
+            prior_participant_count >= 2 and observed_type == "live_game" and
+            (not sport or normalize_sport(old[3]) == normalize_sport(sport)) and
+            (not league or normalize_league(old[4])[0] == league)
+        )
+        if safe_prior_mirror:
+            prior_is_current = True
     # A legacy lane row is often deliberately sparse after its richer
     # provider observation has already materialized a validated event.  Do
     # not let that lossy mirror erase trusted canonical identity on the next
     # incremental sync; a changed rich source fingerprint still re-resolves.
-    if prior_is_current and not (sport or league):
+    if prior_is_current and (not (sport or league) or safe_prior_mirror):
         prior_identity = conn.execute(
             "SELECT ce.event_type,s.name,l.name,ce.metadata_json FROM canonical_events ce "
             "LEFT JOIN sports s ON s.id=ce.sport_id LEFT JOIN leagues l ON l.id=ce.league_id WHERE ce.id=?",
@@ -941,7 +1032,9 @@ def resolve_source_event(conn: sqlite3.Connection, *, source: str, source_event_
     start = utc_instant(start_value, source_timezone=data.get("source_timezone"))
     if not start:
         return {"resolved": False, "reason": "invalid_or_naive_start_timestamp"}
-    start_text = utc_text(start)
+    # Canonical identity follows official kickoff. Lane intervals continue
+    # to come from the provider event, including any pre-match coverage.
+    start_text = utc_text(fixture.kickoff_utc) if fixture else utc_text(start)
     end_text = utc_text(data.get("end_utc") or data.get("end_ms") or data.get("end_time"), source_timezone=data.get("source_timezone"))
     event_type = data.get("program_type") or data.get("event_type") or raw.get("program_type") or raw.get("event_type") or raw.get("eventType") or prior_event_type or "event"
     competition = data.get("competition") or raw.get("competition")
@@ -949,18 +1042,21 @@ def resolve_source_event(conn: sqlite3.Connection, *, source: str, source_event_
     # is merged.  AI may clarify this record, but it cannot supply the same
     # sport, league, or participant evidence that later authorizes it.
     independent_participants = [dict(participant) for participant in participants]
-    independent_sport = bool((raw_sport and not _unverified_classification_id(raw_sport)) or sport_mapping or
+    independent_sport = bool(fixture or (raw_sport and not _unverified_classification_id(raw_sport)) or sport_mapping or
                              (league_mapping and league_mapping.get("sport")) or title_sport or
                              mapped_category_sport or prior_independent_sport)
-    independent_league = bool((raw_league and not _unverified_classification_id(raw_league)) or
+    independent_league = bool(fixture or (raw_league and not _unverified_classification_id(raw_league)) or
                               (league_mapping and league_mapping.get("league")) or
                               (sport_mapping and sport_mapping.get("league")) or title_league or
                               mapped_category_league or prior_independent_league)
     independent_context = independent_sport or independent_league
+    listing = numbered_listing(title_text)
+    explicit_event = bool(len(structured_participants) >= 2 or prior_validated_identity or
+                          (listing and listing.sports_fixture()))
     deterministic_validation = validate_interpretation(
         title=title_text, description=description_text, category=category_text,
         sport=sport, league=league, participants=independent_participants, claimed_type=event_type,
-        explicit_event=bool(len(structured_participants) >= 2 or prior_validated_identity),
+        explicit_event=explicit_event,
         independent_context=independent_context,
         independent_participant_count=len({_norm(item.get("name")) for item in independent_participants if _norm(item.get("name"))}),
         independent_sport=independent_sport,
@@ -1062,7 +1158,7 @@ def resolve_source_event(conn: sqlite3.Connection, *, source: str, source_event_
     validation = (deterministic_validation if deterministic_authoritative else validate_interpretation(
         title=title_text, description=description_text, category=category_text,
         sport=sport, league=league, participants=participants, claimed_type=event_type,
-        explicit_event=bool(len(structured_participants) >= 2 or prior_validated_identity),
+        explicit_event=explicit_event,
         independent_context=independent_context,
         independent_participant_count=len({_norm(item.get("name")) for item in independent_participants if _norm(item.get("name"))}),
         independent_sport=independent_sport,
@@ -1145,10 +1241,23 @@ def resolve_source_event(conn: sqlite3.Connection, *, source: str, source_event_
                 "scheduling_eligible": validation["scheduling_eligible"]}
     if recurring_event:
         metadata["recurring_event"] = recurring_event
+    if fixture:
+        metadata["provenance"].update(sport_source="premier_league_fixture", league_source="premier_league_fixture",
+                                      participant_source="premier_league_fixture")
     if ai_result.get("status") not in {"not_needed", "disabled"}:
         metadata["local_ai"] = {"status": ai_result.get("status"), "model": getattr(active_ai_config, "model", None),
                                 "used": bool(ai_result.get("interpretation"))}
     fingerprint = event_fingerprint(sport=sport, league=league, participants=participants, event_type=str(event_type), start_utc=start_text)
+    if fixture and validation["scheduling_eligible"]:
+        # The ordinary matcher allows ten minutes of drift. When kickoff
+        # moves, retain an existing identity (and its rules) while recording
+        # the exact official time. Reuse an exact identity if it already exists.
+        exact = conn.execute("SELECT id FROM canonical_events WHERE fingerprint=?", (fingerprint,)).fetchone()
+        if exact:
+            canonical_id = exact[0]
+        else:
+            conn.execute("UPDATE canonical_events SET start_utc=?, fingerprint=? WHERE id=?",
+                         (start_text, fingerprint, canonical_id))
     conn.execute("INSERT INTO canonical_events(id,fingerprint,sport_id,league_id,season,competition,stage,round,recurring_event_id,event_type,start_utc,end_utc,venue,status,title,metadata_json,created_utc,updated_utc) "
                  "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET end_utc=COALESCE(excluded.end_utc,canonical_events.end_utc), status=excluded.status,title=COALESCE(excluded.title,canonical_events.title),recurring_event_id=COALESCE(excluded.recurring_event_id,canonical_events.recurring_event_id),metadata_json=excluded.metadata_json,updated_utc=excluded.updated_utc",
                  (canonical_id, fingerprint, sport_id, league_id, data.get("season") or raw.get("season"), competition, data.get("stage") or raw.get("stage"), data.get("round") or raw.get("round"), recurring_event["id"] if recurring_event else None, str(event_type), start_text, end_text, data.get("venue") or raw.get("venue"), data.get("status") or raw.get("status") or "discovered", canonical_display_name(participants, data.get("title")) if validation["scheduling_eligible"] else data.get("title"), json.dumps(metadata), utc_now(), utc_now()))
@@ -1161,6 +1270,8 @@ def resolve_source_event(conn: sqlite3.Connection, *, source: str, source_event_
                 "resolution_context_fingerprint": context_fingerprint,
                 "validation": validation["validation"],
                 "validation_reason": validation["validation_reason"], "scheduling_eligible": validation["scheduling_eligible"]}
+    if fixture and validation["scheduling_eligible"]:
+        evidence["premier_league_fixture"] = fixture._asdict()
     conn.execute("INSERT INTO source_event_records(source,source_event_id,canonical_event_id,confidence,resolution_kind,evidence_json,raw_json,last_seen_utc) VALUES(?,?,?,?,?,?,?,?) "
                  "ON CONFLICT(source,source_event_id) DO UPDATE SET canonical_event_id=excluded.canonical_event_id,confidence=excluded.confidence,resolution_kind=excluded.resolution_kind,evidence_json=excluded.evidence_json,raw_json=excluded.raw_json,last_seen_utc=excluded.last_seen_utc",
                  (source, str(source_event_id), canonical_id, confidence, kind, json.dumps(evidence), json.dumps(raw), utc_now()))
@@ -1377,7 +1488,8 @@ def sync_legacy_events(conn: sqlite3.Connection, *, ai_mode: str = "bounded",
         data.update({"sport_name": sport, "league_name": league, "competitors": competitors})
         source = _legacy_event_source(data, raw)
         source_event_id = str(data["id"])
-        input_fingerprint = _source_input_fingerprint(data, raw)
+        fixture = _official_fixture(conn, source, source_event_id, data, raw)
+        input_fingerprint = _source_input_fingerprint(data, raw, fixture)
         prior_processing = processed.get((source, source_event_id))
         if (retry_targets is None and prior_processing
                 and prior_processing[:2] == (input_fingerprint, context_fingerprint)):

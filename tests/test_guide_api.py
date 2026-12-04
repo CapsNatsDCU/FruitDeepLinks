@@ -105,6 +105,17 @@ class GuideApiTest(unittest.TestCase):
             self.assertIn(start.strftime('start="%Y%m%d%H%M%S +0000"'), xml)
             self.assertIn(end.strftime('stop="%Y%m%d%H%M%S +0000"'), xml)
 
+    def test_xmltv_and_guide_use_the_same_structured_home_and_away(self):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("UPDATE events SET raw_attributes_json=? WHERE id='xtream-event'",
+                         ('{"homeTeam":"Washington Commanders","awayTeam":"Baltimore Ravens"}',))
+            xml_path = Path(self.tmp.name) / "structured.xml"
+            build_lanes_xmltv(conn, str(xml_path))
+        title = "Baltimore Ravens @ Washington Commanders (NFL PPV)"
+        self.assertEqual(title, self.guide(include_placeholders="false").get_json()["programmes"][0]["title"])
+        self.assertIn(f"<title>{title}</title>", xml_path.read_text())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -914,6 +914,9 @@ def main(argv=None):
         reason = "SKIPPED" if skip_scrape else "DISABLED"
         print(f"\n[7-xtream/{total_steps}] Ingesting Xtream IPTV events. {reason}")
     else:
+        run_step("7-pl", total_steps, "Refreshing official Premier League fixtures for Peacock", [
+            "python3", "premier_league.py", "--db", str(DB_PATH),
+        ], allow_fail=True)
         if args.canonical_ai_mode == "bounded":
             budget_fd, budget_path = tempfile.mkstemp(prefix="fruit-xtream-ai-", suffix=".json")
             os.close(budget_fd)

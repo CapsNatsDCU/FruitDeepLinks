@@ -10,6 +10,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from flask import Blueprint, jsonify, request
+from premier_league import guide_event
 
 from db.connection import db_exists, get_conn
 from db.preferences import get_setting, load as load_preferences
@@ -160,7 +161,7 @@ def api_guide():
 
     programmes = []
     for row in rows:
-        item = dict(row)
+        item = guide_event(row)
         is_placeholder = bool(item.get("is_placeholder"))
         metadata = _safe_json(item.get("raw_attributes_json"))
         playable_metadata = _safe_json(item.get("xtream_metadata"))
@@ -185,6 +186,7 @@ def api_guide():
             "title": title, "is_placeholder": is_placeholder,
             "type": "placeholder" if is_placeholder else "real_event",
             "start_utc": start_utc.isoformat(), "end_utc": end_utc.isoformat(),
+            "kickoff_utc": item.get("kickoff_utc"),
             "duration_seconds": int((end_utc - start_utc).total_seconds()),
             "provider": provider, "channel_name": item.get("channel_name"),
             "league": league or item.get("channel_name"),

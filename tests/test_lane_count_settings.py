@@ -54,6 +54,15 @@ class LaneCountSettingsTests(unittest.TestCase):
         self.assertEqual("7", first_command[first_command.index("--lanes") + 1])
         self.assertEqual("success", refresh.refresh_status["last_status"])
 
+    def test_simulation_uses_saved_lane_count_and_accepts_explicit_override(self):
+        self.client.post("/api/settings", json={"num_lanes": 620})
+        with patch("sports_scheduler.simulate", return_value={}) as simulate:
+            for body, expected in (({"days": 14}, 620), ({"lanes": 5}, 5)):
+                response = self.client.post("/api/sports/schedule-simulation", json=body)
+                self.assertEqual(200, response.status_code)
+                self.assertEqual(expected, response.get_json()["lanes"])
+                self.assertEqual((expected, 14), simulate.call_args.args[1:])
+
 
 if __name__ == "__main__":
     unittest.main()

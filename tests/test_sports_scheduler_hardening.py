@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
 from fruit_build_lanes import (Event, build_lanes_with_placeholders, create_lanes,
                                ensure_lane_schema, load_future_events,
                                published_lane_assignments)
-from fruit_export_lanes import build_lanes_xmltv
+from fruit_export_lanes import build_lanes_xmltv, lanes_xmltv_tree
 from fruit_import_appletv import (ensure_events_schema, iso_to_ms, map_apple_to_fruit,
                                   ms_to_iso, upsert_event)
 from filter_integration import get_filtered_playables
@@ -57,6 +57,31 @@ class SportsSchedulerHardeningTests(unittest.TestCase):
             ).fetchall()
             for earlier, later in zip(rows, rows[1:]):
                 self.assertLessEqual(earlier[1], later[0], f"lane {lane_id} has overlapping event intervals")
+
+    def test_cached_numbered_fixture_becomes_a_named_playable_xmltv_programme(self):
+        ensure_events_schema(self.conn)
+        self._reset_lanes(1)
+        start = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=2)
+        matchup = "Boston College vs. Georgia"
+        title = f"US (ESPN+ 337) | NCAA Men`s Basketball: {matchup} ({matchup}) ({start:%Y-%m-%d %H:%M:%S})"
+        self.conn.execute(
+            "INSERT INTO events(id,pvid,title,start_utc,end_utc,channel_name) VALUES(?,?,?,?,?,?)",
+            ("xtream:337", "xtream:337", title, start.isoformat(), (start + timedelta(hours=2)).isoformat(),
+             "US| ESPN+ PPV"),
+        )
+        self.conn.execute(
+            "INSERT INTO playables(event_id,playable_id,provider,logical_service,deeplink_play) VALUES(?,?,?,?,?)",
+            ("xtream:337", "feed337", "espn", "espn", "espn://example"),
+        )
+        with patch("sports_metadata.numbered_listing", return_value=None):
+            self.assertEqual([], load_future_events(self.conn, 2))
+        events = load_future_events(self.conn, 2)
+        build_lanes_with_placeholders(self.conn, events, 1)
+        self.assertEqual(("xtream:337", "feed337"), tuple(self.conn.execute(
+            "SELECT event_id,chosen_playable_id FROM lane_events WHERE is_placeholder=0"
+        ).fetchone()))
+        titles = [item.text for item in lanes_xmltv_tree(self.conn).findall("programme/title")]
+        self.assertIn("[NCAA Men's Basketball] Boston College vs. Georgia (ESPN+)", titles)
 
     def test_future_always_events_do_not_displace_earlier_non_overlapping_events(self):
         self._reset_lanes(50)
@@ -130,6 +155,45 @@ class SportsSchedulerHardeningTests(unittest.TestCase):
                             priority=10000, rule="ALWAYS_SCHEDULE")
         build_lanes_with_placeholders(self.conn, [published, later], 1, assignments)
         self.assertEqual({"published"}, self._scheduled_ids())
+
+    def test_provider_capacity_counts_simultaneous_games_not_all_overlaps(self):
+        ensure_events_schema(self.conn)
+        self._reset_lanes(3)
+        start = datetime.now(UTC).replace(minute=0, second=0, microsecond=0) + timedelta(hours=2)
+        first = self._event("early", start, start + timedelta(hours=1))
+        second = self._event("late", start + timedelta(hours=1), start + timedelta(hours=2))
+        middle = self._event("middle", start + timedelta(minutes=30), start + timedelta(hours=1, minutes=30))
+        extra = self._event("zzz-extra", middle.start, middle.end_padded, canonical="ce-extra")
+        for event in (first, second, middle, extra):
+            self.conn.execute(
+                "INSERT INTO events(id,pvid,title,start_utc,end_utc) VALUES(?,?,?,?,?)",
+                (event.event_id, event.event_id, event.title, event.start.isoformat(), event.end_padded.isoformat()),
+            )
+            self.conn.execute(
+                "INSERT INTO playables(event_id,playable_id,provider,logical_service,deeplink_play) VALUES(?,?,?,?,?)",
+                (event.event_id, event.event_id + '-playable', 'espn', 'espn', 'espn://example'),
+            )
+        self.conn.execute(
+            "INSERT INTO provider_capacities(provider,max_concurrent,updated_utc) VALUES('espn',2,datetime('now'))"
+        )
+        build_lanes_with_placeholders(self.conn, [first, second], 3)
+        previous = published_lane_assignments(self.conn, 3)
+        self._reset_lanes(3)
+        build_lanes_with_placeholders(self.conn, [first, middle, second, extra], 3, previous)
+        self.assertEqual({'early', 'middle', 'late'}, self._scheduled_ids())
+        self.assertEqual(2, self.conn.execute(
+            "SELECT lane_id FROM lane_events WHERE event_id='middle' AND is_placeholder=0"
+        ).fetchone()[0])
+        self.assertEqual(0, self.conn.execute(
+            "SELECT COUNT(*) FROM lane_events WHERE lane_id=3 AND is_placeholder=0"
+        ).fetchone()[0])
+        self.assertEqual('provider_capacity_conflict', self.conn.execute(
+            "SELECT decision FROM scheduling_decisions WHERE canonical_event_id='ce-extra'"
+        ).fetchone()[0])
+        with patch("fruit_build_lanes.PADDING_MINUTES", 0):
+            preview = simulate(self.conn, 3, 2)
+        self.assertEqual({"early", "middle", "late"}, {row["event_id"] for row in preview["scheduled"]})
+        self.assertEqual([], preview["provider_conflicts"])
 
     def test_published_lane_allows_current_playable_choice_to_change(self):
         self._reset_lanes(1)
@@ -297,7 +361,9 @@ class SportsSchedulerHardeningTests(unittest.TestCase):
         event = map_apple_to_fruit(raw)
         upsert_event(self.conn, event)
         self.conn.commit()
-        candidates = load_future_events(self.conn, 90)
+        with patch("fruit_build_lanes.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 10, 31, tzinfo=UTC)
+            candidates = load_future_events(self.conn, 90)
         self.assertEqual(1, len(candidates))
         self.assertEqual("2026-11-01T05:30:00Z", event["start_utc"])
         self.assertEqual("2026-11-01T05:30:00+00:00", candidates[0].start.isoformat())

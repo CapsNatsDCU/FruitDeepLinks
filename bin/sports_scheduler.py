@@ -5,6 +5,19 @@ import sqlite3
 from typing import Any
 
 
+def peak_concurrency(intervals):
+    """Count simultaneous programmes in half-open intervals."""
+    boundaries = []
+    for start, end in intervals:
+        if start < end:
+            boundaries.extend(((start, 1), (end, -1)))
+    active = peak = 0
+    for _, change in sorted(boundaries):
+        active += change
+        peak = max(peak, active)
+    return peak
+
+
 def simulate(conn: sqlite3.Connection, lane_count: int, days_ahead: int) -> dict[str, Any]:
     """Run the production lane-builder without modifying live lanes/exports."""
     from fruit_build_lanes import (build_lanes_with_placeholders, create_lanes,
@@ -37,12 +50,13 @@ def simulate(conn: sqlite3.Connection, lane_count: int, days_ahead: int) -> dict
         ) if normalize_provider(row[0]) != "xtream"}
         conflicts = []
         for provider, maximum in capacities.items():
-            provider_rows = [row for row in scheduled if row.get("chosen_provider") == provider]
+            provider_rows = [row for row in scheduled if normalize_provider(row.get("chosen_provider")) == provider]
             for row in provider_rows:
-                overlaps = [other for other in provider_rows if other["start_utc"] < row["end_utc"] and other["end_utc"] > row["start_utc"]]
-                if len(overlaps) > maximum:
+                peak = peak_concurrency((max(other["start_utc"], row["start_utc"]),
+                                         min(other["end_utc"], row["end_utc"])) for other in provider_rows)
+                if peak > maximum:
                     conflicts.append({"event_id": row["event_id"], "provider": provider,
-                                      "capacity": maximum, "overlap_count": len(overlaps), "reason": "provider_concurrency"})
+                                      "capacity": maximum, "overlap_count": peak, "reason": "provider_concurrency"})
         return {"scheduled": scheduled, "dropped": dropped, "provider_conflicts": conflicts,
                 "uses": "fruit_build_lanes.build_lanes_with_placeholders"}
     finally:

@@ -11,6 +11,26 @@ from xmltv_helpers import build_enhanced_title
 
 
 class EventNamingTest(unittest.TestCase):
+    def test_numbered_provider_listings_keep_programme_and_feed_details(self):
+        examples = (
+            ("US (ESPN+ 337) | NCAA Men`s Basketball: Boston College vs. Georgia (Boston College vs. Georgia)",
+             "[NCAA Men's Basketball] Boston College vs. Georgia (ESPN+)"),
+            ("US (Peacock 019) | Chelsea v. Crystal Palace", "Chelsea vs. Crystal Palace (Peacock)"),
+            ("US (ESPN+ 494) | Volleyball: Trinity (TX) vs. Calvin (Trinity (TX) vs. Calvin)",
+             "[Volleyball] Trinity (TX) vs. Calvin (ESPN+)"),
+            ("(FLSP 563) | track: PSU Winter Classic (PSU Winter Classic)",
+             "track: PSU Winter Classic (FloSports)"),
+            ("US (ESPN+ 459) | Hockey: Wild vs. Ducks (Wild Broadcast)",
+             "Hockey: Wild vs. Ducks (Wild Broadcast) (ESPN+)"),
+            ("US (ESPN+ 468) | NCAA Basketball: A vs. B • C vs. D (A vs. B)",
+             "NCAA Basketball: A vs. B • C vs. D (A vs. B) (ESPN+)"),
+        )
+        for listing, expected in examples:
+            with self.subTest(listing=listing):
+                event = {"title": listing + " (2026-12-01 17:00:10)"}
+                self.assertEqual(expected, programming_name(event))
+                self.assertEqual(expected, build_enhanced_title(event))
+
     def test_explicit_home_away_roles_use_conventional_road_at_home_order(self):
         event = {
             "title": "Noisy provider title",
@@ -62,6 +82,10 @@ class EventNamingTest(unittest.TestCase):
                          build_enhanced_title(event))
         event["title"] = event["title"].replace("NBA PASS PPV", "SOCCER PPV")
         self.assertNotIn("[NBA] TRAIL BLAZERS @ JAZZ", programming_name(event))
+
+    def test_next_slot_keeps_matchup_and_uses_actual_service_label(self):
+        title = "NEXT | RIGHETTI VS. PASO ROBLES | Mon 30 Nov 10:00 EST (US) | 8K EXCLUSIVE | US: NFHS PPV 28"
+        self.assertEqual("RIGHETTI vs. PASO ROBLES (NFHS)", programming_name({"title": title}))
 
     def test_saved_name_is_fallback_and_does_not_get_broadcast_suffix(self):
         event = {

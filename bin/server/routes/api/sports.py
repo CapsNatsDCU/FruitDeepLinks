@@ -639,10 +639,14 @@ def schedule_simulation():
     """Execute the actual allocator on a temporary database, never live lanes."""
     if not db_exists(): return jsonify({"ok": False, "error": "Database not found"}), 404
     body = request.get_json(silent=True) or {}
-    lanes = min(max(int(body.get("lanes", 50)), 1), 500)
-    days = min(max(int(body.get("days", 14)), 1), 90)
     with get_conn() as conn:
-        _prepare_write(conn)
+        from fruit_build_lanes import MAX_LANE_COUNT
+        try:
+            lanes = int(body["lanes"] if "lanes" in body else get_setting(conn, "num_lanes", 50))
+            lanes = min(max(lanes, 1), MAX_LANE_COUNT)
+            days = min(max(int(body.get("days", 14)), 1), 90)
+        except (ValueError, TypeError):
+            return jsonify({"ok": False, "error": "Lanes and days must be integers"}), 400
         from sports_scheduler import simulate
         result = simulate(conn, lanes, days)
     return jsonify({"ok": True, "lanes": lanes, "days": days, **result})

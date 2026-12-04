@@ -124,9 +124,10 @@ def lanes_xmltv_tree(conn: sqlite3.Connection, epg_prefix: str = "lane."):
     # Get all lane events (include raw_attributes_json so we can use Apple images)
     event_columns = {row[1] for row in cur.execute("PRAGMA table_info(events)")}
     normalized_select = "e.normalized_name," if "normalized_name" in event_columns else ""
+    raw_select = "e.raw_attributes_json," if "raw_attributes_json" in event_columns else ""
     cur.execute(f"""
         SELECT le.*,
-               e.title,
+               {raw_select}
                {normalized_select}
                e.synopsis,
                e.channel_name,
@@ -138,12 +139,13 @@ def lanes_xmltv_tree(conn: sqlite3.Connection, epg_prefix: str = "lane."):
           LEFT JOIN events e ON le.event_id = e.id
          ORDER BY le.lane_id, datetime(le.start_utc)
     """)
+    from premier_league import guide_event
     lane_events: Dict[int, List[Dict]] = {}
     for row in cur.fetchall():
         lane_id = row["lane_id"]
         if lane_id not in lane_events:
             lane_events[lane_id] = []
-        lane_events[lane_id].append(dict(row))
+        lane_events[lane_id].append(guide_event(row))
     
     # Build XMLTV
     tv = ET.Element("tv")

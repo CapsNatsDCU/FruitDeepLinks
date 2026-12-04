@@ -10,11 +10,13 @@ _RANK = re.compile(r"^#\d{1,3}\s+")
 _MATCHUP = re.compile(r"\s(?:vs\.?|v\.?|at|@)\s", re.IGNORECASE)
 _ISO_DATE = re.compile(r"\b20\d{2}-\d{2}-\d{2}\b")
 _CLOCK = re.compile(r"\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:am|pm)?\b", re.IGNORECASE)
+_BARE_CLOCK = re.compile(r"\b\d{1,2}\s*(?:am|pm)\b", re.IGNORECASE)
 _CALENDAR_DATE = re.compile(
     r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2}\b",
     re.IGNORECASE,
 )
 _SLASH_DATE = re.compile(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b")
+_SHORT_SLASH_DATE = re.compile(r"\b\d{1,2}/\d{1,2}\b")
 _CHANNEL_NUMBER = re.compile(r"^\d{2}\s+(?=\D)")
 _PROGRAM_LABEL = re.compile(
     r"\b(?:broadcast|halftime|pregame|postgame|highlights?|replay|recap|cutdown|"
@@ -40,7 +42,8 @@ def clean_team_name(value: Any) -> str | None:
     if not 2 <= len(name) <= 80 or not any(character.isalpha() for character in name):
         return None
     if (_MATCHUP.search(name) or _ISO_DATE.search(name) or _CLOCK.search(name)
-            or _CALENDAR_DATE.search(name) or _SLASH_DATE.search(name)
+            or _BARE_CLOCK.search(name) or _CALENDAR_DATE.search(name)
+            or _SLASH_DATE.search(name) or _SHORT_SLASH_DATE.search(name)
             or _PROGRAM_LABEL.search(name) or re.search(r"#\d+", name)
             or re.search(r"[:•|]", name) or re.search(r"\s[-·]\s", name)):
         return None

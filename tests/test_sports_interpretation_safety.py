@@ -84,6 +84,84 @@ class SportsInterpretationSafetyTests(unittest.TestCase):
         self.assertEqual({("Washington Nationals", "away"), ("Philadelphia Phillies", "home")}, self.members(mlb))
         self.assertEqual(("baseball", "MLB"), tuple(self.event_row(mlb)[key] for key in ("sport", "league")))
 
+    def test_pipe_titles_with_dates_and_feed_suffixes_resolve_the_fixture(self):
+        examples = (
+            ("nhl-date", "NHL | 8/29 7pm Capitals at Rangers", "NHL",
+             {("Capitals", "away"), ("Rangers", "home")}),
+            ("nfl-slot", "NFL | 05 - 8/28 6pm Commanders at Ravens", "NFL",
+             {("Commanders", "away"), ("Ravens", "home")}),
+            ("nhl-clock", "NHL | Capitals @ Lightning | 7:00 PM", "NHL",
+             {("Capitals", "away"), ("Lightning", "home")}),
+            ("nhl-timestamp", "NHL | Capitals @ Lightning | 2026-09-01 7:00 PM", "NHL",
+             {("Capitals", "away"), ("Lightning", "home")}),
+        )
+        for source_id, title, league, expected in examples:
+            with self.subTest(title=title):
+                self.assertEqual(expected, {(p["name"], p["role"]) for p in _title_participants(title)})
+                result = self.resolve(source_id, title)
+                self.assertTrue(result["scheduling_eligible"])
+                self.assertEqual(league, self.event_row(result)["league"])
+        for title in (
+            "NHL | Capitals @ Lightning | Rangers @ Bruins",
+            "NHL | 7pm @ 9pm",
+        ):
+            with self.subTest(title=title):
+                self.assertEqual([], _title_participants(title))
+                self.assertFalse(self.resolve(title, title)["scheduling_eligible"])
+
+    def test_numbered_espn_listing_needs_one_explicit_sports_fixture(self):
+        def listing(programme):
+            return f"US (ESPN+ 337) | {programme} (2026-12-01 17:00:10)"
+
+        result = self.resolve("college", listing(
+            "NCAA Men`s Basketball: Boston College vs. Georgia (Boston College vs. Georgia)"))
+        self.assertTrue(result["scheduling_eligible"])
+        self.assertEqual({("Boston College", "participant"), ("Georgia", "participant")}, self.members(result))
+        self.assertEqual("NCAA Men's Basketball", self.event_row(result)["league"])
+        for programme in (
+            "Hockey: Sharks at Devils (Sharks at Devils) Pregame",
+            "Hockey: Sharks vs. Devils • Wild vs. Ducks (Sharks vs. Devils)",
+            "Hockey: Sharks vs. Devils (Wild vs. Ducks)",
+            "Hockey: Sharks vs. TBD (Sharks vs. TBD)",
+            "ESPN+: Boston College vs. Georgia (Boston College vs. Georgia)",
+        ):
+            with self.subTest(programme=programme):
+                self.assertFalse(self.resolve(programme, listing(programme))["scheduling_eligible"])
+
+    def test_sparse_mirror_retains_verified_matchup_only_for_same_game(self):
+        self.conn.execute("CREATE TABLE events(id TEXT PRIMARY KEY,title TEXT,start_utc TEXT,end_utc TEXT,raw_attributes_json TEXT,classification_json TEXT)")
+        rich_ids = {}
+        for source_id, mirror_title, mirror_start, program_type in (
+            ("xtream:same", "NHL PPV", START, None),
+            ("xtream:non-game", "- NO EVENT STREAMING -", START, None),
+            ("xtream:postgame", "NHL PPV", START, "postgame"),
+            ("xtream:reused", "NHL PPV", "2026-10-12T17:00:00Z", None),
+        ):
+            rich = resolve_source_event(self.conn, source="xtream", source_event_id=source_id, data={
+                "title": "Capitals at Rangers", "sport_name": "Hockey", "league_name": "NHL",
+                "start_utc": START,
+                "competitors": [{"name": "Washington Capitals", "homeAway": "away"},
+                                {"name": "New York Rangers", "homeAway": "home"}],
+            }, ai_mode="disabled")
+            self.assertTrue(rich["scheduling_eligible"])
+            rich_ids[source_id] = rich["canonical_event_id"]
+            self.conn.execute("INSERT INTO events VALUES(?,?,?,?,?,?)", (
+                source_id, mirror_title, mirror_start, "2026-10-12T21:00:00Z",
+                json.dumps({"provider": "xtream", "program_type": program_type}), "[]",
+            ))
+        sync_legacy_events(self.conn, ai_mode="disabled")
+        mappings = {row["source_event_id"]: row["canonical_event_id"] for row in self.conn.execute(
+            "SELECT source_event_id,canonical_event_id FROM source_event_records"
+        )}
+        self.assertEqual(rich_ids["xtream:same"], mappings["xtream:same"])
+        for source_id in ("xtream:non-game", "xtream:postgame", "xtream:reused"):
+            self.assertNotEqual(rich_ids[source_id], mappings[source_id])
+            metadata = json.loads(self.conn.execute(
+                "SELECT ce.metadata_json FROM canonical_events ce JOIN source_event_records ser "
+                "ON ser.canonical_event_id=ce.id WHERE ser.source_event_id=?", (source_id,)
+            ).fetchone()[0])
+            self.assertFalse(metadata["scheduling_eligible"])
+
     def test_explicit_football_listing_with_provider_wrappers(self):
         title = "(FLSP 733) | football: Bridgewater College (VA) vs Roanoke (Bridgewater (VA) vs Roanoke) (2026-10-31 14:00:55)"
         participants = _title_participants(title)

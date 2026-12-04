@@ -495,11 +495,13 @@ def build_enhanced_title(event: Dict) -> str:
     """
     # Prefer a generated matchup; use the saved normalized_name when no
     # matchup can be generated. Preserve either result before source cleanup.
+    if event.get("guide_title"):
+        return event["guide_title"]
     title = programming_name(event)
     if event.get("normalized_name"):
         return title
     generated = title != (event.get("title") or "Sports Event")
-    if generated and " @ " in title:
+    if generated and (" @ " in title or " vs. " in title):
         return title
     synopsis = event.get("synopsis") or ""
     event_id = event.get("id", "")

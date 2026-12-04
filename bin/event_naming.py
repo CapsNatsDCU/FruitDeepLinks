@@ -13,6 +13,8 @@ import re
 import sqlite3
 from typing import Any, Dict, Iterable, Optional, Tuple
 
+from provider_titles import numbered_listing
+
 
 _SEPARATOR_RE = re.compile(r"\s+(?:at|vs\.?|v|@)\s+", re.IGNORECASE)
 _DATE_PREFIX_RE = re.compile(
@@ -203,7 +205,7 @@ def _label_from_value(value: Any) -> Optional[str]:
     return None
 
 
-def _broadcast_label(event: Dict[str, Any]) -> Optional[str]:
+def _broadcast_label(event: Dict[str, Any], slot_broadcaster: Optional[str] = None) -> Optional[str]:
     """Find an explicit broadcast/network/feed label without guessing one."""
     roots = [event]
     raw = _json(event.get("raw_attributes_json"))
@@ -211,20 +213,28 @@ def _broadcast_label(event: Dict[str, Any]) -> Optional[str]:
         roots.append(raw)
     keys = (
         "broadcast_name", "broadcaster", "network_name", "network",
-        "broadcast", "feed_name", "channel_name",
+        "broadcast", "feed_name",
     )
+    if not slot_broadcaster:
+        keys += ("channel_name",)
     for root in roots:
         for item in _walk_dicts(root):
             for key in keys:
                 label = _label_from_value(item.get(key))
                 if label and label.lower() not in {"sports", "sports event", "xtream"}:
                     return label
-    return None
+    return slot_broadcaster
 
 
 def _title_matchup(title: Optional[str]) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     title = _text(title)
     if not title:
+        return None, None, None
+    listing = numbered_listing(title)
+    if listing:
+        pair = listing.matchup()
+        if pair:
+            return pair[0], pair[2], listing.label or None
         return None, None, None
 
     # Pipe-delimited Xtream/social labels often have a clean matchup segment.
@@ -257,17 +267,11 @@ def build_normalized_name(event: Dict[str, Any], broadcast_name: Optional[str] =
     order.  Untyped competitor/title order is preserved rather than guessed.
     """
     title = str(event.get("title") or "")
-    segments = [segment.strip() for segment in title.split("|")]
-    if (len(segments) == 5 and segments[0].casefold() == "next"
-            and re.fullmatch(r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+\d{1,2}\s+"
-                             r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+"
-                             r"(?:[01]?\d|2[0-3]):[0-5]\d\s+(?:EDT|EST)\s+\(US\)",
-                             segments[2], re.IGNORECASE)
-            and segments[3].casefold() == "8k exclusive"
-            and re.fullmatch(r"US:\s*NBA PASS PPV\s+\d{1,3}", segments[4], re.IGNORECASE)):
+    listing = numbered_listing(title)
+    if listing and listing.broadcaster.casefold() == "nba pass":
         fixture = re.fullmatch(
             r"[A-Z]{2,4}\s+-\s+(?P<home>.+?)\s+VS\s+[A-Z]{2,4}\s+-\s+(?P<away>.+)",
-            segments[1], re.IGNORECASE,
+            listing.programme, re.IGNORECASE,
         )
         if fixture:
             home, away = _text(fixture.group("home")), _text(fixture.group("away"))
@@ -277,20 +281,29 @@ def build_normalized_name(event: Dict[str, Any], broadcast_name: Optional[str] =
                 return f"{name} ({broadcast})" if broadcast else name
     home, away, explicit_roles = _team_pair_from_metadata(event)
     title_left, title_right, title_league = _title_matchup(event.get("title") or event.get("title_brief"))
-    if not home and title_left:
+    if (not home or not away) and title_left:
         home, away = title_left, title_right
         explicit_roles = False
     if not home or not away:
         return None
 
+    if listing:
+        # Only the numbered provider slot tells us the broadcaster. Labels
+        # like "ESPN+" on the programme itself add no sport information.
+        title_league = listing.label if listing.label.casefold() != listing.broadcaster.casefold() else None
     league = (
         _text(event.get("league_name") or event.get("league"))
         or _classification_league(event.get("classification_json"))
         or title_league
     )
-    matchup = f"{away} @ {home}" if explicit_roles else f"{home} @ {away}"
+    separator = "@"
+    if listing and not explicit_roles:
+        parsed = listing.matchup()
+        if not parsed or parsed[1] not in {"at", "@"}:
+            separator = "vs."
+    matchup = f"{away} @ {home}" if explicit_roles else f"{home} {separator} {away}"
     title = f"[{league}] {matchup}" if league else matchup
-    broadcast = _text(broadcast_name) or _broadcast_label(event)
+    broadcast = _text(broadcast_name) or _broadcast_label(event, listing.broadcaster if listing else None)
     if broadcast and broadcast.lower() not in title.lower():
         title = f"{title} ({broadcast})"
     return title
@@ -305,7 +318,12 @@ def programming_name(event: Dict[str, Any], broadcast_name: Optional[str] = None
     if override:
         return override
     title = _text(event.get("title")) or "Sports Event"
-    broadcast = _text(broadcast_name) or _broadcast_label(event)
+    listing = numbered_listing(title)
+    if listing:
+        title = listing.programme
+        if listing.label and listing.label.casefold() != listing.broadcaster.casefold():
+            title = f"{listing.label}: {title}"
+    broadcast = _text(broadcast_name) or _broadcast_label(event, listing.broadcaster if listing else None)
     if broadcast and broadcast.lower() not in title.lower():
         return f"{title} ({broadcast})"
     return title

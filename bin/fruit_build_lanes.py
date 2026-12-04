@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """fruit_build_lanes.py - Build FruitDeepLinks virtual lanes from events"""
 import os, argparse, json, sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -24,6 +24,7 @@ except ImportError:
         return fallback
 
 from xtream_mode import is_xtream_only
+from sports_scheduler import peak_concurrency
 from manual_lane_overrides import forced_event_ids
 
 
@@ -88,6 +89,7 @@ class Event:
     sports_rule: str = "NORMAL"
     legacy_event_ids: Tuple[str, ...] = ()
     manual_force: bool = False
+    confirmed_fixtures: Dict[str, str] = field(default_factory=dict)
 
 
 def ms_to_dt(ts_ms: int) -> datetime:
@@ -273,10 +275,13 @@ def load_future_events(conn: sqlite3.Connection, days_ahead: int, *, canonical_a
         canonical_event_id = None
         sports_priority = 0
         sports_rule = "NORMAL"
+        confirmed_fixtures = {}
         if applicable_rule:
             mappings = conn.execute(
                 "SELECT ser.canonical_event_id,ce.metadata_json,ce.sport_id,ce.league_id,"
-                "(SELECT COUNT(*) FROM canonical_event_participants cep WHERE cep.event_id=ce.id) AS participant_count FROM source_event_records ser "
+                "(SELECT COUNT(*) FROM canonical_event_participants cep WHERE cep.event_id=ce.id) AS participant_count, "
+                "CASE WHEN json_valid(ser.evidence_json) THEN json_extract(ser.evidence_json,'$.premier_league_fixture') END "
+                "FROM source_event_records ser "
                 "JOIN canonical_events ce ON ce.id=ser.canonical_event_id "
                 "WHERE ser.source_event_id=? ORDER BY ser.confidence DESC,ser.last_seen_utc DESC",
                 (event_id,),
@@ -302,6 +307,8 @@ def load_future_events(conn: sqlite3.Connection, days_ahead: int, *, canonical_a
                     continue
                 if mapping is not None:
                     canonical_event_id = mapping[0]
+                    if mapping[5] and canonical_metadata.get("scheduling_eligible"):
+                        confirmed_fixtures[event_id] = mapping[5]
                 # Raw providers and local AI may associate a sport/team with a
                 # source, but lanes only receive a deterministic accepted
                 # canonical event.  This is intentionally before rules: an
@@ -342,7 +349,8 @@ def load_future_events(conn: sqlite3.Connection, days_ahead: int, *, canonical_a
             sports_rule = "MANUAL_FORCE"
         events.append(
             Event(event_id, pvid, slug, title, channel_name, start_dt, end_padded,
-                  canonical_event_id, sports_priority, sports_rule, manual_force=manual_force)
+                  canonical_event_id, sports_priority, sports_rule, manual_force=manual_force,
+                  confirmed_fixtures=confirmed_fixtures)
         )
 
     # A canonical event is one scheduling candidate even when Apple, Xtream,
@@ -363,6 +371,7 @@ def load_future_events(conn: sqlite3.Connection, days_ahead: int, *, canonical_a
             min(item.start for item in rows), max(item.end_padded for item in rows),
             canonical_id, representative.sports_priority, representative.sports_rule,
             tuple(item.event_id for item in rows), any(item.manual_force for item in rows),
+            {source: fixture for item in rows for source, fixture in item.confirmed_fixtures.items()},
         ))
     for event in ungrouped:
         canonical_events.append(Event(
@@ -404,6 +413,8 @@ def ensure_lane_schema(conn: sqlite3.Connection):
         chosen_deeplink TEXT,
         PRIMARY KEY (lane_id, event_id, start_utc))"""
     )
+    if "premier_league_fixture_json" not in {row[1] for row in cur.execute("PRAGMA table_info(lane_events)")}:
+        cur.execute("ALTER TABLE lane_events ADD COLUMN premier_league_fixture_json TEXT")
     conn.commit()
 
 
@@ -553,7 +564,7 @@ def build_lanes_with_placeholders(
         filtered_out = 0
         for ev in events:
             best = playable_cache.get(ev.event_id, [])
-            if enabled_services and not best and not ev.manual_force:
+            if (enabled_services or ev.confirmed_fixtures) and not best and not ev.manual_force:
                 filtered_out += 1
                 continue
             filtered_events.append(ev)
@@ -639,10 +650,15 @@ def build_lanes_with_placeholders(
         limit = provider_capacities.get(provider)
         if not provider or limit is None:
             return True
-        active = [entry for entry, _, selected in scheduled
-                  if entry is not ignored and _provider(selected) == provider
-                  and entry.start < event.end_padded and entry.end_padded > event.start]
-        return len(active) < limit
+        if limit < 1:
+            return False
+        # Count simultaneous programmes during this candidate, not every
+        # programme that intersects it at some point. Two published games
+        # that run back to back consume only one provider slot at a time.
+        peak = peak_concurrency((max(entry.start, event.start), min(entry.end_padded, event.end_padded))
+                                for entry, _, selected in scheduled
+                                if entry is not ignored and _provider(selected) == provider)
+        return peak < limit
 
     def _select_playable(event: Event, ignored: Optional[Event] = None) -> Optional[Dict[str, Any]]:
         for playable in playable_cache.get(event.event_id, []):
@@ -844,8 +860,9 @@ def build_lanes_with_placeholders(
                     chosen_playable_id,
                     chosen_provider,
                     chosen_logical_service,
-                    chosen_deeplink
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    chosen_deeplink,
+                    premier_league_fixture_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     lane_id,
@@ -858,6 +875,7 @@ def build_lanes_with_placeholders(
                     chosen_provider,
                     chosen_logical_service,
                     chosen_deeplink,
+                    ev.confirmed_fixtures.get((best or {}).get("event_id") or ev.event_id),
                 ),
             )
             current = ev.end_padded

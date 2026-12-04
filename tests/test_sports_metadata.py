@@ -39,6 +39,8 @@ class SportsMetadataTests(unittest.TestCase):
             "NHL Frozen Frenzy • BOS",
             "Blue Jackets (from 10/12/13)",
             "French Language Broadcast Nashville",
+            "8/29 7pm Capitals",
+            "7pm",
         ):
             self.assertIsNone(clean_team_name(title), title)
 
