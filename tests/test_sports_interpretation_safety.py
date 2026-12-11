@@ -128,6 +128,62 @@ class SportsInterpretationSafetyTests(unittest.TestCase):
             with self.subTest(programme=programme):
                 self.assertFalse(self.resolve(programme, listing(programme))["scheduling_eligible"])
 
+    def test_btn_fixtures_keep_sport_division_roles_and_rematches(self):
+        def listing(label, programme):
+            return f"(US) (BTN+ 008) | {label}: {programme} (2026-12-11 17:50:00)"
+
+        canonical_ids = set()
+        for label, sport, league in (
+            ("Basketball (W)", "basketball", "NCAA Women's Basketball"),
+            ("Basketball (M)", "basketball", "NCAA Men's Basketball"),
+            ("Ice Hockey (W)", "ice_hockey", "NCAA Women's Ice Hockey"),
+            ("Ice Hockey (M)", "ice_hockey", "NCAA Men's Ice Hockey"),
+            ("Wrestling", "wrestling", "NCAA Wrestling"),
+        ):
+            for day in (11, 12):
+                title = listing(label, "#10 UM_Duluth at #2 Wisconsin").replace("12-11", f"12-{day}")
+                result = self.resolve(f"{label}-{day}", title, start_utc=f"2026-12-{day}T22:50:00Z")
+                self.assertTrue(result["scheduling_eligible"])
+                self.assertEqual({("UM Duluth", "away"), ("Wisconsin", "home")}, self.members(result))
+                row = self.event_row(result)
+                self.assertEqual((sport, league), (row["sport"], row["league"]))
+                canonical_ids.add(result["canonical_event_id"])
+        self.assertEqual(10, len(canonical_ids))
+        for label, programme in (
+            ("Basketball (M)", "MPSF Men's Volleyball Media Day"),
+            ("Basketball (W)", "Media Day at Northwestern"),
+            ("Ice Hockey (M)", "TBD at Wisconsin"),
+            ("Ice Hockey (W)", "Ohio State at Minnesota at Wisconsin"),
+            ("Gymnastics (W)", "Maryland Exhibition: Red vs. Black"),
+            ("Studio", "Illinois at Wisconsin"),
+        ):
+            with self.subTest(programme=programme):
+                title = listing(label, programme)
+                self.assertEqual([], _title_participants(title))
+                self.assertFalse(self.resolve(programme, title)["scheduling_eligible"])
+
+    def test_dazn_requires_a_scoped_competition_and_one_matchup(self):
+        for programme, competition, sport, members in (
+            ("Surrey 89ers v Leicester Riders", "Super League Basketball", "basketball", {"Surrey 89ers", "Leicester Riders"}),
+            ("Bayern Munich vs. Nürnberg", "Frauen Bundesliga", "soccer", {"Bayern Munich", "Nürnberg"}),
+        ):
+            title = f"Next | {programme} | {competition} | 2026-12-11 | 19:30 (GMT) | 8K EXCLUSIVE | US: DAZN PPV 33"
+            result = self.resolve(competition, title)
+            self.assertTrue(result["scheduling_eligible"])
+            self.assertEqual({(name, "participant") for name in members}, self.members(result))
+            row = self.event_row(result)
+            self.assertEqual((sport, competition), (row["sport"], row["league"]))
+        for body in ("Alpha vs. Beta | Premier League", "Alpha vs. TBD | Frauen Bundesliga",
+                     "Alpha vs. Beta vs. Gamma | Frauen Bundesliga", "Alpha vs. Beta: Weigh-In | Frauen Bundesliga",
+                     "Alpha vs. Beta | Episode 2 | Frauen Bundesliga", "Chris Vernon Show | NBA"):
+            with self.subTest(body=body):
+                title = f"Next | {body} | 2026-12-11 | 19:30 (GMT) | 8K EXCLUSIVE | US: DAZN PPV 33"
+                self.assertFalse(self.resolve(body, title)["scheduling_eligible"])
+        weigh_in = "Next | Soro vs. Liddard: Weigh-In | Matchroom Boxing | 2026-12-11 | 16:00 (GMT) | 8K EXCLUSIVE | US: DAZN PPV 26"
+        result = self.resolve("weigh-in", weigh_in, sport_name="Boxing", league_name="Matchroom Boxing",
+                              competitors=[{"name": "Soro"}, {"name": "Liddard"}])
+        self.assertFalse(result["scheduling_eligible"])
+
     def test_sparse_mirror_retains_verified_matchup_only_for_same_game(self):
         self.conn.execute("CREATE TABLE events(id TEXT PRIMARY KEY,title TEXT,start_utc TEXT,end_utc TEXT,raw_attributes_json TEXT,classification_json TEXT)")
         rich_ids = {}

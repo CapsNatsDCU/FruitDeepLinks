@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Optional
 
 from team_identity import clean_team_name
-from provider_titles import numbered_listing
+from provider_titles import is_dazn_support_programme, numbered_listing
 import premier_league
 
 
@@ -209,12 +209,14 @@ def _metadata_text(data: Mapping[str, Any], raw: Mapping[str, Any]) -> tuple[str
 
 
 def _context_from_text(text: str) -> tuple[str | None, str | None]:
-    normalized = _norm(text)
+    # _norm separates words with single spaces. Padding also matches aliases
+    # at the start and end without a regex search per alias and listing.
+    normalized = f" {_norm(text)} "
     for alias, (league, sport) in _LEAGUE_ALIASES.items():
-        if re.search(r"(?:^| )" + re.escape(alias) + r"(?: |$)", normalized):
+        if f" {alias} " in normalized:
             return sport, league
     for alias, sport in _SPORT_ALIASES.items():
-        if alias and re.search(r"(?:^| )" + re.escape(alias) + r"(?: |$)", normalized):
+        if alias and f" {alias} " in normalized:
             return sport, None
     return None, None
 
@@ -282,6 +284,8 @@ def _infer_program_type(title: str, description: str, claimed: Any, *, sport: st
     has_matchup = bool(re.search(r"(?:@|\b(?:at|vs\.?|v\.?|x)\b)", raw_text, re.IGNORECASE))
     if any(marker in text for marker in _NON_EVENT_MARKERS) or title.count("#") >= 4 or not text:
         return "no_event", "deterministic_rule"
+    if is_dazn_support_programme(title):
+        return "sports_other", "deterministic_rule"
     if re.search(r"\b(pre ?game)\b", text): return "pregame", "deterministic_rule"
     if re.search(r"\b(post ?game|press conference)\b", text): return "postgame", "deterministic_rule"
     if "qualifying" in text: return "qualifying", "deterministic_rule"
@@ -402,6 +406,8 @@ def _source_input_fingerprint(data: Mapping[str, Any], raw: Mapping[str, Any], f
     listing = numbered_listing(title)
     if listing and listing.sports_fixture():
         material["numbered_fixture_version"] = 1
+    elif is_dazn_support_programme(title):
+        material["dazn_support_programme_version"] = 1
     if (title.lstrip().upper().startswith("NEXT |") and
             re.search(r"\|\s*US:\s*NBA PASS PPV\s+\d{1,3}\s*$", title, re.IGNORECASE)):
         # Re-resolve prior NBA Pass observations after correcting the
@@ -658,6 +664,8 @@ def _title_participants(title: Any) -> list[dict[str, Any]]:
         roles = ("away", "home") if separator in {"at", "@"} else ("participant", "participant")
         return [{"name": clean_team_name(name), "role": role}
                 for name, role in zip((left, right), roles)]
+    if listing and listing.broadcaster == "BTN+":
+        return []
     peacock_fixture = bool(re.match(r"^US\s*\(Peacock\s+\d{1,3}\)\s*\|", text, re.IGNORECASE))
     espn_hockey_fixture = bool(re.match(
         r"^US\s*\(ESPN\+\s+\d{1,3}\)\s*\|\s*Hockey\s*:", text, re.IGNORECASE))
@@ -765,6 +773,10 @@ def _event_candidates(conn: sqlite3.Connection, *, sport_id: str | None, league_
     rows = conn.execute("SELECT id,start_utc,event_type FROM canonical_events WHERE sport_id IS ? AND league_id IS ? "
                         "AND start_utc BETWEEN ? AND ?", (sport_id, league_id, lower, upper)).fetchall()
     wanted = {_norm(p["name"]) for p in participants if _norm(p.get("name"))}
+    if not wanted:
+        # Time and scope alone cannot reach the confidence threshold. Retain
+        # the candidate count for diagnostics without loading their rosters.
+        return None, 0.0, {"candidate_count": len(rows), "reason": "ambiguous_or_insufficient_evidence"}
     wanted_roles = {(_norm(p["name"]), _norm(p.get("role"))) for p in participants if _norm(p.get("name")) and p.get("role") in {"home", "away"}}
     scored = []
     for row in rows:
@@ -897,7 +909,15 @@ def resolve_source_event(conn: sqlite3.Connection, *, source: str, source_event_
     if (_unverified_classification_id(raw_league) and
             not any(mapping and mapping.get("league") for mapping in (league_mapping, sport_mapping))):
         league = None
-    title_sport, title_league = _context_from_text(f"{title_text} {description_text}")
+    listing = numbered_listing(title_text)
+    numbered_fixture = listing.sports_fixture() if listing else None
+    if numbered_fixture and listing.sport:
+        title_sport, title_league = listing.sport, listing.label
+    elif numbered_fixture and listing.broadcaster == "BTN+":
+        title_sport, _ = _context_from_text(listing.label)
+        title_league = listing.label
+    else:
+        title_sport, title_league = _context_from_text(f"{title_text} {description_text}")
     category_sport, category_league = _context_from_text(category_text)
     # A category is a discovery hint until an operator has checked and mapped
     # this exact provider label. A global label override is too broad here:
@@ -1050,9 +1070,8 @@ def resolve_source_event(conn: sqlite3.Connection, *, source: str, source_event_
                               (sport_mapping and sport_mapping.get("league")) or title_league or
                               mapped_category_league or prior_independent_league)
     independent_context = independent_sport or independent_league
-    listing = numbered_listing(title_text)
     explicit_event = bool(len(structured_participants) >= 2 or prior_validated_identity or
-                          (listing and listing.sports_fixture()))
+                          numbered_fixture)
     deterministic_validation = validate_interpretation(
         title=title_text, description=description_text, category=category_text,
         sport=sport, league=league, participants=independent_participants, claimed_type=event_type,

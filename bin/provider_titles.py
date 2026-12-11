@@ -8,7 +8,8 @@ from team_identity import clean_team_name
 
 
 _NUMBERED_LISTING = re.compile(
-    r"^(?:US\s*\((?P<network>ESPN\+|Peacock)\s+\d{1,3}\)|\(FLSP\s+\d{1,3}\))"
+    r"^(?:US\s*\((?P<network>ESPN\+|Peacock)\s+\d{1,3}\)|\(FLSP\s+\d{1,3}\)"
+    r"|\(US\)\s*\((?P<btn>BTN\+)\s+\d{1,3}\))"
     r"\s*\|\s*(?P<body>[^|]+?)\s+\(20\d{2}-\d{2}-\d{2}\s+\d{1,2}:\d{2}:\d{2}\)$",
     re.IGNORECASE,
 )
@@ -18,10 +19,47 @@ _NEXT_SLOT = re.compile(
     r"\s+(?:EDT|EST)\s+\(US\)\s*\|\s*8K EXCLUSIVE\s*\|\s*US:\s*(?P<service>[^|:]+?)\s+PPV\s+\d{1,3}",
     re.IGNORECASE,
 )
+_DAZN_SLOT = re.compile(
+    r"NEXT\s*\|\s*(?P<programme>[^|]+?)\s*\|\s*(?:(?P<episode>Episode \d+)\s*\|\s*)?"
+    r"(?P<league>[^|]+?)\s*\|\s*"
+    r"20\d{2}-\d{2}-\d{2}\s*\|\s*(?:[01]?\d|2[0-3]):[0-5]\d\s+\(GMT\)\s*\|\s*"
+    r"8K EXCLUSIVE\s*\|\s*US:\s*DAZN PPV \d{1,3}", re.IGNORECASE,
+)
+_DAZN_SUPPORT_PROGRAMME = re.compile(
+    r"\b(?:preview|show|press conference|weigh[ -]?in|watch[ -]?along)\b", re.IGNORECASE,
+)
+# Match the full competition segment. A bare "Premier League" in a mixed
+# sports feed cannot identify either the sport or the country.
+_DAZN_COMPETITIONS = {
+    "super league basketball": "basketball",
+    "frauen bundesliga": "soccer",
+    "caf u-17 africa cup of nations qualifiers": "soccer",
+    "tt premier league - trinidad and tobago": "soccer",
+    "1st division - albania": "soccer",
+    "higher league - ethiopia": "soccer",
+    "national super league - mauritius": "soccer",
+    "premier league - seychelles": "soccer",
+    "premier league - eswatini": "soccer",
+    "premier league - sierra leone": "soccer",
+    "championship league - tanzania": "soccer",
+    "premier league - antigua": "soccer",
+    "campionato - san marino": "soccer",
+    "première division - mali": "soccer",
+    "ligue 1 - burkina faso": "soccer",
+    "first division league - oman": "soccer",
+    "division 1 - uae": "soccer",
+}
 _SEPARATOR = re.compile(r"\s+(at|@|vs\.?|v\.?)\s+", re.IGNORECASE)
 _FIXTURE_LABELS = {
     "ncaa men's basketball", "ncaa women's basketball", "hockey", "soccer", "volleyball",
     "nba", "nhl",
+}
+_BTN_LABELS = {
+    "basketball (m)": "NCAA Men's Basketball",
+    "basketball (w)": "NCAA Women's Basketball",
+    "ice hockey (m)": "NCAA Men's Ice Hockey",
+    "ice hockey (w)": "NCAA Women's Ice Hockey",
+    "wrestling": "NCAA Wrestling",
 }
 
 
@@ -31,6 +69,7 @@ class NumberedListing:
     label: str
     programme: str
     repeated: bool
+    sport: str | None = None
 
     def matchup(self) -> tuple[str, str, str] | None:
         parts = _SEPARATOR.split(self.programme)
@@ -43,29 +82,56 @@ class NumberedListing:
         return left, separator.casefold(), right
 
     def sports_fixture(self) -> tuple[str, str, str] | None:
-        """Require a sport label and a repeated two-team fixture to supply event evidence."""
-        if self.broadcaster != "ESPN+" or not self.repeated or self.label.casefold() not in _FIXTURE_LABELS:
+        """Recognize the explicit fixture grammar for each supported provider."""
+        if self.broadcaster == "BTN+":
+            if self.label not in _BTN_LABELS.values() or re.search(
+                r"\b(?:media day|showcase|exhibition|meet the|preview|press conference)\b", self.programme, re.I
+            ):
+                return None
+        elif self.broadcaster == "ESPN+":
+            if not self.repeated or self.label.casefold() not in _FIXTURE_LABELS:
+                return None
+        elif self.broadcaster != "DAZN" or not self.sport:
             return None
         if re.search(r"\b(?:TBD|TBA|winner of|loser of|multiview|whiparound)\b", self.programme, re.I):
             return None
-        return self.matchup()
+        pair = self.matchup()
+        if self.broadcaster == "BTN+" and pair and pair[1] not in {"at", "@"}:
+            return None
+        return pair
+
+
+def is_dazn_support_programme(title: str) -> bool:
+    """An explicitly marked episode or companion show in a dated DAZN slot."""
+    slot = _DAZN_SLOT.fullmatch(title.strip())
+    return bool(slot and (slot["episode"] or _DAZN_SUPPORT_PROGRAMME.search(slot["programme"])))
 
 
 def numbered_listing(title: str) -> NumberedListing | None:
     title = title.strip()
+    dazn = _DAZN_SLOT.fullmatch(title)
+    if dazn:
+        league = dazn["league"]
+        sport = _DAZN_COMPETITIONS.get(league.casefold())
+        if sport and not dazn["episode"] and not _DAZN_SUPPORT_PROGRAMME.search(dazn["programme"]):
+            return NumberedListing("DAZN", league, dazn["programme"], False, sport)
+        return None
     slot = _NEXT_SLOT.fullmatch(title)
     if slot:
         return NumberedListing(slot["service"].strip(), "", slot["programme"].strip(), False)
     match = _NUMBERED_LISTING.fullmatch(title)
     if not match:
         return None
-    broadcaster = {"espn+": "ESPN+", "peacock": "Peacock"}.get(
-        (match["network"] or "").casefold(), "FloSports"
+    broadcaster = {"espn+": "ESPN+", "peacock": "Peacock", "btn+": "BTN+"}.get(
+        (match["network"] or match["btn"] or "").casefold(), "FloSports"
     )
     body = " ".join(match["body"].replace("`", "'").split())
     label, colon, programme = body.partition(": ")
     if not colon:
         label, programme = "", body
+    if match["btn"]:
+        label = _BTN_LABELS.get(label.casefold(), label)
+        programme = programme.replace("_", " ")
     # The echo can itself contain parentheses (for example, Trinity (TX)).
     # Keep different subtitles, languages, feeds and divisions visible.
     echo = re.fullmatch(r"(.+?)\s+\(\1\)", programme, re.IGNORECASE)

@@ -44,6 +44,13 @@ class EventNamingTest(unittest.TestCase):
         }
         self.assertEqual("[NHL] Toronto Maple Leafs @ Montreal Canadiens", build_normalized_name(event))
 
+    def test_btn_guide_keeps_rank_and_division_and_cleans_slot_and_time(self):
+        event = {"title": "(US) (BTN+ 008) | Ice Hockey (W): #10 UM_Duluth at #2 Wisconsin (2026-12-11 17:50:00)",
+                 "raw_attributes_json": json.dumps({"broadcast_name": "US| BTN+ PPV"})}
+        expected = "[NCAA Women's Ice Hockey] #10 UM Duluth @ #2 Wisconsin (BTN+)"
+        self.assertEqual(expected, programming_name(event))
+        self.assertEqual(expected, build_enhanced_title(event))
+
     def test_untyped_title_order_is_preserved_and_pipe_labels_are_supported(self):
         event = {"title": "NHL | Capitals @ Lightning | 2026-09-04 7:00 PM"}
         self.assertEqual("[NHL] Capitals @ Lightning", build_normalized_name(event))

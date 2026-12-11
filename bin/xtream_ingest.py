@@ -1064,9 +1064,18 @@ def parse_start_from_name(
         hour, minute, second = _time_from_name_match(match)
 
         if date_kind not in {"us_without_year", "textual_month_without_year"}:
+            clock_zone = zone
+            if date_kind == "iso" and "|" in match.group():
+                # Some feeds use separate date and clock fields and print the
+                # clock's timezone in parentheses before the next pipe.
+                suffix = re.match(r"\s*\(([a-zA-Z]{2,5})\)\s*(?:\||$)", text[match.end():])
+                if suffix:
+                    clock_zone = _SAFE_TIMEZONE_ABBREVIATIONS.get(suffix[1].upper())
+                    if clock_zone is None:
+                        return None
             try:
                 parsed = datetime(
-                    int(match.group("year")), month, day, hour, minute, second, tzinfo=zone
+                    int(match.group("year")), month, day, hour, minute, second, tzinfo=clock_zone
                 )
             except ValueError:
                 return None

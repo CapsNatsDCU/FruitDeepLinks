@@ -712,6 +712,23 @@ class XtreamParsingTest(unittest.TestCase):
                     datetime(*expected, tzinfo=timezone.utc),
                 )
 
+    def test_iso_pipe_clock_honors_gmt_and_structured_epg_precedence(self):
+        title = ("Next | Surrey 89ers v Leicester Riders | Super League Basketball | "
+                 "2026-12-11 | 19:30 (GMT) | 8K EXCLUSIVE | US: DAZN PPV 33")
+        now = datetime(2026, 12, 11, 12, tzinfo=timezone.utc)
+        stream = {"name": title, "stream_id": "33"}
+        def ingest():
+            return normalize_stream(stream, "10", "US| DAZN PPV", config(), now=now)["event"]
+
+        first = ingest()
+        self.assertEqual("2026-12-11T19:30:00Z", first["start_utc"])
+        self.assertEqual("2026-12-11T21:30:00Z", first["end_utc"])
+        stream["epg_start"] = "2026-12-11T19:45:00Z"
+        self.assertEqual("2026-12-11T19:45:00Z", ingest()["start_utc"])
+        self.assertEqual(first["id"], ingest()["id"])
+        self.assertIsNone(parse_start_from_name(title.replace("(GMT)", "(XYZ)"), "UTC", now))
+        self.assertIsNone(parse_start_from_name(title, "UTC", now + timedelta(days=30)))
+
     def test_nba_pass_pipe_date_uses_explicit_edt_and_bounded_window(self):
         name = ("NEXT | UTA - JAZZ VS POR - TRAIL BLAZERS | Sat 31 Oct 14:00 EDT (US) "
                 "| 8K EXCLUSIVE | US: NBA PASS PPV 1")

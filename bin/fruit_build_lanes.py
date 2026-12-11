@@ -26,6 +26,7 @@ except ImportError:
 from xtream_mode import is_xtream_only
 from sports_scheduler import peak_concurrency
 from manual_lane_overrides import forced_event_ids
+from provider_titles import is_dazn_support_programme
 
 
 def _get_int_env(names, default):
@@ -298,7 +299,8 @@ def load_future_events(conn: sqlite3.Connection, days_ahead: int, *, canonical_a
                     # sport, league, or participant identity retain their
                     # historic lane behavior.  Once metadata identifies a
                     # sports interpretation, only a validated event passes.
-                    no_interpretation = not candidate[2] and not candidate[3] and not candidate[4]
+                    no_interpretation = (not candidate[2] and not candidate[3] and not candidate[4]
+                                         and not is_dazn_support_programme(title or ""))
                     if candidate_metadata.get("scheduling_eligible", False) or no_interpretation:
                         mapping, canonical_metadata = candidate, candidate_metadata
                         break

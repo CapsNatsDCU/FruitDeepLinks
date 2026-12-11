@@ -83,6 +83,25 @@ class SportsSchedulerHardeningTests(unittest.TestCase):
         titles = [item.text for item in lanes_xmltv_tree(self.conn).findall("programme/title")]
         self.assertIn("[NCAA Men's Basketball] Boston College vs. Georgia (ESPN+)", titles)
 
+    def test_dazn_episode_cannot_replace_an_unrelated_same_time_listing(self):
+        ensure_events_schema(self.conn)
+        self._reset_lanes(2)
+        start = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=1)
+        suffix = f" | {start:%Y-%m-%d} | {start:%H:%M} (GMT) | 8K EXCLUSIVE | US: DAZN PPV"
+        for identifier, title in (
+            ("aaa-episode", "Next | Ask Fabrizio Romano | Episode 2 | Fabrizio Romano" + suffix + " 19"),
+            ("bbb-legacy", "Community tournament"),
+            ("ccc-fixture", "Next | Bayern Munich vs. Nürnberg | Frauen Bundesliga" + suffix + " 30"),
+        ):
+            self.conn.execute("INSERT INTO events(id,pvid,title,start_utc,end_utc) VALUES(?,?,?,?,?)",
+                              (identifier, identifier, title, start.isoformat(), (start + timedelta(hours=2)).isoformat()))
+            self.conn.execute("INSERT INTO playables(event_id,playable_id,provider,deeplink_play) VALUES(?,?,?,?)",
+                              (identifier, identifier, "espn", "espn://example"))
+        build_lanes_with_placeholders(self.conn, load_future_events(self.conn, 2), 2)
+        self.assertEqual({"bbb-legacy", "ccc-fixture"}, self._scheduled_ids())
+        titles = [node.text for node in lanes_xmltv_tree(self.conn).findall("programme/title")]
+        self.assertIn("[Frauen Bundesliga] Bayern Munich vs. Nürnberg (DAZN)", titles)
+
     def test_future_always_events_do_not_displace_earlier_non_overlapping_events(self):
         self._reset_lanes(50)
         today = datetime.now(UTC).replace(minute=0, second=0, microsecond=0) + timedelta(hours=2)
