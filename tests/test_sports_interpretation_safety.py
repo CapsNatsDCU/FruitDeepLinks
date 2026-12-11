@@ -162,6 +162,18 @@ class SportsInterpretationSafetyTests(unittest.TestCase):
                 self.assertEqual([], _title_participants(title))
                 self.assertFalse(self.resolve(programme, title)["scheduling_eligible"])
 
+    def test_flosports_repeated_fixture_with_numeric_listing_id(self):
+        for label, sport in (("FloHockey", "ice_hockey"), ("FloRugby", "rugby")):
+            body = "North_Shore vs South (North_Shore vs South) [409156]"
+            title = f"(FLSP 365) | {label}: {body} (2026-12-11 18:30:00)"
+            result = self.resolve(label, title)
+            self.assertTrue(result["scheduling_eligible"])
+            self.assertEqual({("North Shore", "participant"), ("South", "participant")}, self.members(result))
+            self.assertEqual(sport, self.event_row(result)["sport"])
+            self.assertIsNone(self.event_row(result)["league"])
+            mismatch = title.replace("(North_Shore vs South)", "(North_Shore vs East)")
+            self.assertFalse(self.resolve(label + "-conflict", mismatch)["scheduling_eligible"])
+
     def test_dazn_requires_a_scoped_competition_and_one_matchup(self):
         for programme, competition, sport, members in (
             ("Surrey 89ers v Leicester Riders", "Super League Basketball", "basketball", {"Surrey 89ers", "Leicester Riders"}),

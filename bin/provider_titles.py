@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 
 from team_identity import clean_team_name
 
@@ -52,8 +53,10 @@ _DAZN_COMPETITIONS = {
 _SEPARATOR = re.compile(r"\s+(at|@|vs\.?|v\.?)\s+", re.IGNORECASE)
 _FIXTURE_LABELS = {
     "ncaa men's basketball", "ncaa women's basketball", "hockey", "soccer", "volleyball",
-    "nba", "nhl",
+    "nba", "nhl", "basketball", "swimming and diving", "spanish laliga", "spanish laliga 2",
 }
+_FLO_SPORTS = {"flohockey": "ice_hockey", "florugby": "rugby"}
+_LALIGA_LABELS = {"spanish laliga", "spanish laliga 2"}
 _BTN_LABELS = {
     "basketball (m)": "NCAA Men's Basketball",
     "basketball (w)": "NCAA Women's Basketball",
@@ -71,8 +74,16 @@ class NumberedListing:
     repeated: bool
     sport: str | None = None
 
-    def matchup(self) -> tuple[str, str, str] | None:
-        parts = _SEPARATOR.split(self.programme)
+    @property
+    def spanish_audio(self) -> bool:
+        return (self.broadcaster == "ESPN+" and self.label.casefold() in _LALIGA_LABELS
+                and self.programme.casefold().endswith(" (esp)"))
+
+    def matchup(self, *, strip_audio_label: bool = False) -> tuple[str, str, str] | None:
+        programme = self.programme
+        if strip_audio_label and self.spanish_audio:
+            programme = programme[:-6].rstrip()
+        parts = _SEPARATOR.split(programme)
         if len(parts) != 3:
             return None
         left, separator, right = (part.strip() for part in parts)
@@ -91,11 +102,14 @@ class NumberedListing:
         elif self.broadcaster == "ESPN+":
             if not self.repeated or self.label.casefold() not in _FIXTURE_LABELS:
                 return None
+        elif self.broadcaster == "FloSports":
+            if not self.repeated or self.label.casefold() not in _FLO_SPORTS:
+                return None
         elif self.broadcaster != "DAZN" or not self.sport:
             return None
         if re.search(r"\b(?:TBD|TBA|winner of|loser of|multiview|whiparound)\b", self.programme, re.I):
             return None
-        pair = self.matchup()
+        pair = self.matchup(strip_audio_label=True)
         if self.broadcaster == "BTN+" and pair and pair[1] not in {"at", "@"}:
             return None
         return pair
@@ -107,6 +121,7 @@ def is_dazn_support_programme(title: str) -> bool:
     return bool(slot and (slot["episode"] or _DAZN_SUPPORT_PROGRAMME.search(slot["programme"])))
 
 
+@lru_cache(maxsize=2048)
 def numbered_listing(title: str) -> NumberedListing | None:
     title = title.strip()
     dazn = _DAZN_SLOT.fullmatch(title)
@@ -132,7 +147,13 @@ def numbered_listing(title: str) -> NumberedListing | None:
     if match["btn"]:
         label = _BTN_LABELS.get(label.casefold(), label)
         programme = programme.replace("_", " ")
+    if broadcaster == "FloSports" and label.casefold() in _FLO_SPORTS:
+        # The bracketed number identifies the stream listing, not a team.
+        programme = re.sub(r"\s+\[\d+\]$", "", programme).replace("_", " ")
     # The echo can itself contain parentheses (for example, Trinity (TX)).
     # Keep different subtitles, languages, feeds and divisions visible.
     echo = re.fullmatch(r"(.+?)\s+\(\1\)", programme, re.IGNORECASE)
-    return NumberedListing(broadcaster, label, echo[1] if echo else programme, bool(echo))
+    sport = _FLO_SPORTS.get(label.casefold()) if broadcaster == "FloSports" else None
+    if broadcaster == "ESPN+" and label.casefold() in _LALIGA_LABELS:
+        sport = "soccer"
+    return NumberedListing(broadcaster, label, echo[1] if echo else programme, bool(echo), sport)

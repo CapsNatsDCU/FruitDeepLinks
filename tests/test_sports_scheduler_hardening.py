@@ -102,6 +102,20 @@ class SportsSchedulerHardeningTests(unittest.TestCase):
         titles = [node.text for node in lanes_xmltv_tree(self.conn).findall("programme/title")]
         self.assertIn("[Frauen Bundesliga] Bayern Munich vs. Nürnberg (DAZN)", titles)
 
+    def test_laliga_audio_feeds_share_one_candidate_and_honor_language(self):
+        ensure_events_schema(self.conn)
+        start = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=2)
+        for identifier, stamp, suffix in (("spanish", start, " (ESP)"), ("primary", start + timedelta(minutes=1), "")):
+            matchup = "Villarreal vs. Rayo" + suffix
+            title = f"US (ESPN+ 310) | Spanish LALIGA: {matchup} ({matchup}) ({stamp:%Y-%m-%d %H:%M:%S})"
+            self.conn.execute("INSERT INTO events(id,pvid,title,start_utc,end_utc) VALUES(?,?,?,?,?)",
+                              (identifier, identifier, title, stamp.isoformat(), (stamp + timedelta(hours=2)).isoformat()))
+        for language, expected in (("en", "primary"), ("es", "spanish"), ("both", "spanish")):
+            with patch("fruit_build_lanes.load_user_preferences", return_value={"language_preference": language}):
+                events = load_future_events(self.conn, 2)
+            self.assertEqual([expected], [event.event_id for event in events])
+            self.assertEqual({"primary", "spanish"}, set(events[0].legacy_event_ids))
+
     def test_future_always_events_do_not_displace_earlier_non_overlapping_events(self):
         self._reset_lanes(50)
         today = datetime.now(UTC).replace(minute=0, second=0, microsecond=0) + timedelta(hours=2)

@@ -31,6 +31,11 @@ class EventNamingTest(unittest.TestCase):
                 self.assertEqual(expected, programming_name(event))
                 self.assertEqual(expected, build_enhanced_title(event))
 
+    def test_numbered_flohockey_guide_uses_service_and_omits_slot_id(self):
+        event = {"title": "(FLSP 281) | FloHockey: Boston Hockey Acad vs Comets (Boston Hockey Acad vs Comets) [409163] (2026-12-11 13:15:00)",
+                 "raw_attributes_json": json.dumps({"broadcast_name": "US| FLO ⱽᴵᴾ PPV"})}
+        self.assertEqual("[FloHockey] Boston Hockey Acad vs. Comets (FloSports)", build_enhanced_title(event))
+
     def test_explicit_home_away_roles_use_conventional_road_at_home_order(self):
         event = {
             "title": "Noisy provider title",

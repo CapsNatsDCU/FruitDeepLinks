@@ -221,7 +221,9 @@ def _broadcast_label(event: Dict[str, Any], slot_broadcaster: Optional[str] = No
         for item in _walk_dicts(root):
             for key in keys:
                 label = _label_from_value(item.get(key))
-                if slot_broadcaster in {"BTN+", "DAZN"} and label and label.casefold() == f"us| {slot_broadcaster.casefold()} ppv":
+                if slot_broadcaster in {"BTN+", "DAZN", "ESPN+"} and label and label.casefold() == f"us| {slot_broadcaster.casefold()} ppv":
+                    return slot_broadcaster
+                if slot_broadcaster == "FloSports" and label and label.casefold() in {"us| flo ppv", "us| flo ⱽᴵᴾ ppv".casefold()}:
                     return slot_broadcaster
                 if label and label.lower() not in {"sports", "sports event", "xtream"}:
                     return label

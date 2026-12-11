@@ -26,7 +26,7 @@ except ImportError:
 from xtream_mode import is_xtream_only
 from sports_scheduler import peak_concurrency
 from manual_lane_overrides import forced_event_ids
-from provider_titles import is_dazn_support_programme
+from provider_titles import is_dazn_support_programme, numbered_listing
 
 
 def _get_int_env(names, default):
@@ -364,8 +364,16 @@ def load_future_events(conn: sqlite3.Connection, days_ahead: int, *, canonical_a
         (grouped.setdefault(event.canonical_event_id, []).append(event)
          if event.canonical_event_id else ungrouped.append(event))
     canonical_events: List[Event] = []
+    language = prefs.get("language_preference", "en")
     for canonical_id, rows in grouped.items():
         rows.sort(key=lambda item: (not item.manual_force, item.start, item.event_id))
+        if len(rows) > 1 and language in {"en", "es"}:
+            spanish_feeds = {item.event_id for item in rows
+                             if (listing := numbered_listing(item.title or "")) and listing.spanish_audio}
+            if spanish_feeds:
+                # Keep chronological order within the preferred audio group.
+                rows.sort(key=lambda item: (not item.manual_force,
+                                            (item.event_id in spanish_feeds) != (language == "es")))
         representative = rows[0]
         canonical_events.append(Event(
             representative.event_id, representative.pvid, representative.slug,

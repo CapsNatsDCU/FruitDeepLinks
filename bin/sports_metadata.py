@@ -495,8 +495,10 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
       samples_json TEXT NOT NULL DEFAULT '[]', first_seen_utc TEXT NOT NULL, last_seen_utc TEXT NOT NULL,
       disappeared_utc TEXT);
     CREATE INDEX IF NOT EXISTS idx_source_event_canonical ON source_event_records(canonical_event_id);
+    CREATE INDEX IF NOT EXISTS idx_source_event_lookup ON source_event_records(source_event_id,confidence DESC,last_seen_utc DESC);
     CREATE INDEX IF NOT EXISTS idx_rules_target ON sports_rules(target_type, target_id, enabled);
     CREATE INDEX IF NOT EXISTS idx_canonical_events_time ON canonical_events(start_utc);
+    CREATE INDEX IF NOT EXISTS idx_canonical_scope_time ON canonical_events(sport_id,league_id,start_utc);
     """)
     # Existing Fruit databases already have canonical_events.  Keep the racing
     # catalog link additive and idempotent rather than asking operators to
@@ -770,19 +772,27 @@ def _event_candidates(conn: sqlite3.Connection, *, sport_id: str | None, league_
     # SQLite compares ISO text; use UTC ISO bounds rather than epoch integers.
     lower = datetime.fromtimestamp(start.timestamp() - 600, UTC).isoformat().replace("+00:00", "Z")
     upper = datetime.fromtimestamp(start.timestamp() + 600, UTC).isoformat().replace("+00:00", "Z")
-    rows = conn.execute("SELECT id,start_utc,event_type FROM canonical_events WHERE sport_id IS ? AND league_id IS ? "
-                        "AND start_utc BETWEEN ? AND ?", (sport_id, league_id, lower, upper)).fetchall()
+    scope = "WHERE ce.sport_id IS ? AND ce.league_id IS ? AND ce.start_utc BETWEEN ? AND ?"
+    params = (sport_id, league_id, lower, upper)
     wanted = {_norm(p["name"]) for p in participants if _norm(p.get("name"))}
     if not wanted:
         # Time and scope alone cannot reach the confidence threshold. Retain
         # the candidate count for diagnostics without loading their rosters.
-        return None, 0.0, {"candidate_count": len(rows), "reason": "ambiguous_or_insufficient_evidence"}
+        count = conn.execute(f"SELECT COUNT(*) FROM canonical_events ce {scope}", params).fetchone()[0]
+        return None, 0.0, {"candidate_count": count, "reason": "ambiguous_or_insufficient_evidence"}
     wanted_roles = {(_norm(p["name"]), _norm(p.get("role"))) for p in participants if _norm(p.get("name")) and p.get("role") in {"home", "away"}}
     scored = []
-    for row in rows:
-        participant_rows = conn.execute("SELECT display_name,role FROM canonical_event_participants WHERE event_id=?", (row[0],)).fetchall()
-        names = {_norm(r[0]) for r in participant_rows}
-        roles = {(_norm(r[0]), _norm(r[1])) for r in participant_rows if r[1] in {"home", "away"}}
+    rosters = {}
+    for event_id, candidate_type, name, role in conn.execute(
+        "SELECT ce.id,ce.event_type,p.display_name,p.role FROM canonical_events ce "
+        f"LEFT JOIN canonical_event_participants p ON p.event_id=ce.id {scope}", params
+    ):
+        roster = rosters.setdefault((event_id, candidate_type), [])
+        if name is not None:
+            roster.append((_norm(name), role))
+    for (event_id, candidate_type), roster in rosters.items():
+        names = {name for name, _ in roster}
+        roles = {(name, role) for name, role in roster if role in {"home", "away"}}
         overlap = len(wanted & names)
         exact_set = bool(wanted) and wanted == names
         role_match = bool(wanted_roles) and wanted_roles == roles
@@ -793,10 +803,10 @@ def _event_candidates(conn: sqlite3.Connection, *, sport_id: str | None, league_
             score += 0.35
         if role_match:
             score += 0.05
-        if _norm(row[2]) == _norm(event_type):
+        if _norm(candidate_type) == _norm(event_type):
             score += 0.03
         score = min(score, 1.0)
-        scored.append((score, row[0], {"participant_overlap": overlap, "exact_participant_set": exact_set,
+        scored.append((score, event_id, {"participant_overlap": overlap, "exact_participant_set": exact_set,
                                        "home_away_match": role_match, "time_tolerance_minutes": 10}))
     scored.sort(key=lambda item: (-item[0], item[1]))
     if scored and scored[0][0] >= .9 and (len(scored) == 1 or scored[0][0] > scored[1][0]):
@@ -912,7 +922,8 @@ def resolve_source_event(conn: sqlite3.Connection, *, source: str, source_event_
     listing = numbered_listing(title_text)
     numbered_fixture = listing.sports_fixture() if listing else None
     if numbered_fixture and listing.sport:
-        title_sport, title_league = listing.sport, listing.label
+        title_sport = listing.sport
+        title_league = None if listing.broadcaster == "FloSports" else listing.label
     elif numbered_fixture and listing.broadcaster == "BTN+":
         title_sport, _ = _context_from_text(listing.label)
         title_league = listing.label
