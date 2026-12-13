@@ -296,6 +296,13 @@ class SportsInterpretationSafetyTests(unittest.TestCase):
         ).fetchone()[0]
         self.assertTrue(json.loads(current)["scheduling_eligible"])
 
+    def test_nba_los_angeles_alias_resolves_and_merges_provider_feeds(self):
+        short = self.resolve("nba-short", "San Antonio Spurs vs LA Clippers @ Dec 13 7:00 PM :NBA  05")
+        full = self.resolve("nba-full", "San Antonio Spurs vs Los Angeles Clippers @ Dec 13 7:00 PM :NBA  05")
+        self.assertTrue(short["scheduling_eligible"])
+        self.assertEqual(short["canonical_event_id"], full["canonical_event_id"])
+        self.assertIn(("Los Angeles Clippers", "home"), self.members(short))
+
     def test_numbered_nba_and_sportsnet_nhl_fixtures(self):
         cases = (
             ("Boston Celtics vs Chicago Bulls @ Oct 30 7:30 PM :NBA  02", "NBA"),

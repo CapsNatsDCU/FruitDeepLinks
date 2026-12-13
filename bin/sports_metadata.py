@@ -232,6 +232,7 @@ def _canonical_builtin_participant(name: Any, *, league: str | None) -> str:
         "NHL": {"wsh": "Washington Capitals", "washington capitals": "Washington Capitals", "phi": "Philadelphia Flyers", "philadelphia flyers": "Philadelphia Flyers"},
         "MLB": {"wsh": "Washington Nationals", "washington nationals": "Washington Nationals", "phi": "Philadelphia Phillies", "philadelphia phillies": "Philadelphia Phillies", "angels": "Los Angeles Angels", "los angeles angels": "Los Angeles Angels"},
         "NFL": {"commanders": "Washington Commanders", "washington commanders": "Washington Commanders", "eagles": "Philadelphia Eagles", "philadelphia eagles": "Philadelphia Eagles"},
+        "NBA": {"la clippers": "Los Angeles Clippers", "la lakers": "Los Angeles Lakers"},
         "MLS": {"dc": "D.C. United", "d c": "D.C. United", "dc united": "D.C. United", "d c united": "D.C. United", "atlanta": "Atlanta United FC", "atlanta united": "Atlanta United FC", "atlanta united fc": "Atlanta United FC"},
     }
     if league in aliases and normalized in aliases[league]:
@@ -403,6 +404,9 @@ def _source_input_fingerprint(data: Mapping[str, Any], raw: Mapping[str, Any], f
     if fixture:
         material["premier_league_fixture"] = fixture
     title = str(data.get("title") or "")
+    if re.search(r"\bL\.?\s*A\.?\s+(?:Clippers|Lakers)\b", title, re.IGNORECASE):
+        # Revisit cached provider records after adding these NBA-scoped aliases.
+        material["nba_los_angeles_alias_version"] = 1
     listing = numbered_listing(title)
     if listing and listing.sports_fixture():
         material["numbered_fixture_version"] = 1
