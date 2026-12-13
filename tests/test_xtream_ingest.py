@@ -773,6 +773,23 @@ class XtreamParsingTest(unittest.TestCase):
             self.assertEqual({"NFL": [game]}, load(conn, now))
             self.assertEqual({}, load(conn, now + timedelta(days=2)))
 
+    def test_espn_hockey_broadcasts_match_one_verified_nhl_game(self):
+        now = datetime(2026, 12, 12, 15, tzinfo=timezone.utc)
+        game = {"id": "1", "away": ["Anaheim Ducks", "Ducks"], "home": ["Buffalo Sabres", "Sabres"],
+                "start": "2026-12-13T00:00:00+00:00"}
+        for label in ("Hockey", "NHL"):
+            for feed in ("Ducks", "Sabres"):
+                name = f"US (ESPN+ 492) | {label}: Ducks vs. Sabres ({feed} Broadcast) (2026-12-12 19:00:25)"
+                result = normalize_stream({"name": name, "stream_id": feed}, "10", "US| ESPN+ PPV",
+                                          config(), now, team_fixtures={"NHL": [game]})
+                self.assertEqual("Anaheim Ducks at Buffalo Sabres", result["event"]["title"])
+                self.assertEqual("2026-12-13T00:00:00Z", result["event"]["start_utc"])
+                self.assertEqual("NHL", json.loads(result["event"]["raw_attributes_json"])["league"])
+        bad = name.replace("Sabres Broadcast", "Rangers Broadcast")
+        result = normalize_stream({"name": bad, "stream_id": "x"}, "10", "US| ESPN+ PPV",
+                                  config(), now, team_fixtures={"NHL": [game]})
+        self.assertNotIn("league", json.loads(result["event"]["raw_attributes_json"]))
+
     def test_yearless_dates_choose_previous_or_next_year_at_boundary(self):
         previous = parse_start_from_name(
             "NHL | 12/31 11pm Capitals at Rangers",

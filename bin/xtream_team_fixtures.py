@@ -84,13 +84,25 @@ def match(fixtures, title, category, listed_start, now, zone):
         leagues = (league,)
     else:
         listing = numbered_listing(title)
-        if not (listing and listing.broadcaster == "Peacock" and not listing.label and listed_start):
+        if not listing or not listed_start:
             return None
-        pair = listing.matchup()
+        hockey = None
+        if listing.broadcaster == "ESPN+" and listing.label.casefold() in {"nhl", "hockey"}:
+            hockey = re.fullmatch(r"(.+?)\s+\(([A-Za-z .'-]+) Broadcast\)", listing.programme, re.I)
+        if hockey:
+            from provider_titles import NumberedListing
+            pair = NumberedListing("ESPN+", "NHL", hockey[1], False).matchup()
+            if not pair or hockey[2].casefold() not in {pair[0].casefold(), pair[2].casefold(), "national"}:
+                return None
+            leagues = ("NHL",)
+        elif listing.broadcaster == "Peacock" and not listing.label:
+            pair = listing.matchup()
+            leagues = LEAGUES
+        else:
+            return None
         if not pair or pair[1] not in {"vs", "vs.", "v", "v."}:
             return None
         left, _, right = pair
-        leagues = LEAGUES
     left, right = left.strip().casefold(), right.strip().casefold()
     matches = []
     for league in leagues:

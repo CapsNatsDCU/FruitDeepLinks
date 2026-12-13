@@ -83,6 +83,34 @@ class SportsSchedulerHardeningTests(unittest.TestCase):
         titles = [item.text for item in lanes_xmltv_tree(self.conn).findall("programme/title")]
         self.assertIn("[NCAA Men's Basketball] Boston College vs. Georgia (ESPN+)", titles)
 
+    def test_espn_hockey_feeds_merge_into_one_playable_lane(self):
+        import json
+        from xtream_ingest import XtreamConfig, ensure_schema as ensure_xtream_schema, ingest_payload
+        from xtream_team_fixtures import ensure_schema as ensure_fixture_schema
+
+        ensure_xtream_schema(self.conn)
+        ensure_fixture_schema(self.conn)
+        self._reset_lanes(2)
+        now = datetime.now(UTC).replace(second=0, microsecond=0)
+        start = now + timedelta(hours=2)
+        game = {"id": "1", "away": ["Anaheim Ducks", "Ducks"], "home": ["Buffalo Sabres", "Sabres"],
+                "start": start.isoformat()}
+        self.conn.execute("INSERT INTO xtream_team_fixture_cache VALUES(?,?,?)",
+                          ("NHL", now.isoformat(), json.dumps([game])))
+        self.conn.commit()
+        streams = [{"stream_id": str(i),
+                    "name": f"US (ESPN+ {i}) | {label}: Ducks vs. Sabres ({feed} Broadcast) ({start:%Y-%m-%d %H:%M:%S})"}
+                   for i, label, feed in ((1, "NHL", "Sabres"), (2, "Hockey", "Ducks"))]
+        config = XtreamConfig(True, "http://example.invalid", "user", "pass", ("10",), "UTC")
+        ingest_payload(self.conn, [{"category_id": "10", "category_name": "US| ESPN+ PPV"}],
+                       {"10": streams}, config, now=now)
+        candidates = load_future_events(self.conn, 2)
+        self.assertEqual(1, len(candidates))
+        self.assertEqual(2, len(candidates[0].legacy_event_ids))
+        with patch("fruit_build_lanes.is_xtream_only", return_value=True):
+            build_lanes_with_placeholders(self.conn, candidates, 2)
+        self.assertEqual(1, len(self._scheduled_ids()))
+
     def test_dazn_episode_cannot_replace_an_unrelated_same_time_listing(self):
         ensure_events_schema(self.conn)
         self._reset_lanes(2)
