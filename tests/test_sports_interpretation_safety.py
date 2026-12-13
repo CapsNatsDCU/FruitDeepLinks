@@ -174,6 +174,15 @@ class SportsInterpretationSafetyTests(unittest.TestCase):
             mismatch = title.replace("(North_Shore vs South)", "(North_Shore vs East)")
             self.assertFalse(self.resolve(label + "-conflict", mismatch)["scheduling_eligible"])
 
+    def test_college_ppv_dated_matchups_keep_division_and_neutral_roles(self):
+        for prefix, league in (("NCAAM", "NCAA Men's Basketball"), ("NCAAW", "NCAA Women's Basketball")):
+            title = f"{prefix}: Boston University vs Maine @ Dec 12 1:00 PM :NCAAB  01"
+            result = self.resolve(prefix, title)
+            self.assertTrue(result["scheduling_eligible"])
+            self.assertEqual(league, self.event_row(result)["league"])
+            self.assertEqual({("Boston University", "participant"), ("Maine", "participant")}, self.members(result))
+            self.assertFalse(self.resolve(prefix + "-studio", title.replace("Boston University vs Maine", "Countdown to Tip Off"))["scheduling_eligible"])
+
     def test_dazn_requires_a_scoped_competition_and_one_matchup(self):
         for programme, competition, sport, members in (
             ("Surrey 89ers v Leicester Riders", "Super League Basketball", "basketball", {"Surrey 89ers", "Leicester Riders"}),

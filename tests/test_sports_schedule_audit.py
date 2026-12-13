@@ -128,9 +128,24 @@ class SportsScheduleAuditTests(unittest.TestCase):
 
     def test_college_public_feed_cap_does_not_claim_complete_schedule(self):
         save_enabled_keys(self.conn,['ncaa-fbs'])
-        result=refresh(self.conn,force=True,now=NOW,getter=lambda *a,**kw:Response({'events':[{}]*25}))
+        result=refresh(self.conn,force=True,now=NOW,getter=lambda *a,**kw:Response({'events':[{}]*kw['params']['limit']}))
         self.assertEqual(result['status'],'unavailable')
         self.assertEqual(result['details']['ncaa-fbs'],'response_limit_reached')
+
+    def test_college_audits_request_full_division_by_day(self):
+        save_enabled_keys(self.conn, ["ncaa-fbs", "ncaa-mbb", "ncaa-wbb"])
+        calls = []
+        def daily(url, **kwargs):
+            params = kwargs["params"]
+            calls.append((url, params))
+            self.assertEqual(8, len(params["dates"]))
+            self.assertEqual(80 if "football" in url else 50, params["groups"])
+            return Response({"events": [{"id": str(i), "name": f"Game {i}", "date": "2026-10-01T19:00Z"}
+                                        for i in range(40)]})
+        result = refresh(self.conn, force=True, now=NOW, days=2, getter=daily)
+        self.assertEqual("complete", result["status"])
+        self.assertEqual(120, result["event_count"])
+        self.assertEqual(12, len(calls))
 
     def test_snapshot_reports_missing_playable_and_scheduled_without_authorizing_events(self):
         save_enabled_keys(self.conn, ["nfl"])

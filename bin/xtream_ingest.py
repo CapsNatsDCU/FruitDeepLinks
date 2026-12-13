@@ -28,6 +28,7 @@ from urllib.parse import quote
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
+import xtream_team_fixtures
 
 from xtream_transport import configure_session, curl_transport_args
 from xtream_gate import AccountBusy, AccountDisabled, AccountGate
@@ -1099,7 +1100,7 @@ def _first_timestamp(stream: Mapping[str, Any], keys: Iterable[str],
 
 def normalize_stream(stream: Mapping[str, Any], category_id: str,
                      category_name: str, config: XtreamConfig,
-                     now: Optional[datetime] = None) -> Optional[dict[str, Any]]:
+                     now: Optional[datetime] = None, *, team_fixtures=None) -> Optional[dict[str, Any]]:
     stream_id = stream.get("stream_id")
     original_name = str(stream.get("name") or "").strip()
     epg = stream.get("xtream_epg") or {}
@@ -1122,11 +1123,12 @@ def normalize_stream(stream: Mapping[str, Any], category_id: str,
         event_window_days=config.event_window_days,
     )
 
-    start = _first_timestamp(
+    provider_start = _first_timestamp(
         timing_stream,
         ("epg_start", "start_timestamp", "start_utc", "start_time", "event_start"),
         config.timezone_name,
-    ) or (motorsport or {}).get("start")
+    )
+    start = provider_start or (motorsport or {}).get("start")
     if start is None:
         # A short EPG response often upgrades a generic PPV slot into the
         # actual matchup but omits separate start_timestamp fields.  Retain
@@ -1146,6 +1148,14 @@ def normalize_stream(stream: Mapping[str, Any], category_id: str,
                 now=now,
                 event_window_days=config.event_window_days,
             )
+    team_fixture = None
+    if team_fixtures and (not epg_title or epg_title == original_name):
+        team_fixture = xtream_team_fixtures.match(
+            team_fixtures, original_name, category_name, start,
+            now or datetime.now(timezone.utc), _configured_zone(config.timezone_name))
+    listed_start = start
+    if team_fixture and not provider_start:
+        start = team_fixture[2]
     if start is None or not _is_within_event_window(start, now, config.event_window_days):
         return None
 
@@ -1212,6 +1222,17 @@ def normalize_stream(stream: Mapping[str, Any], category_id: str,
         {"type": "provider_category", "value": category_name or str(category_id)}
     ]
     genres = ["Sports"]
+    if team_fixture:
+        league, game, kickoff = team_fixture
+        sport = xtream_team_fixtures.LEAGUES[league][1]
+        metadata.update(sport=sport, league=league, fixture_id=game["id"], kickoff_utc=kickoff.isoformat(),
+                        competitors=[{"name": game[role][0], "homeAway": role} for role in ("away", "home")])
+        if not provider_start:
+            metadata["timing_source"] = "provider_matchup_and_fixture_time"
+            if listed_start:
+                metadata["listed_start_utc"] = listed_start.isoformat()
+        classifications.extend([{"type": "league", "value": league}, {"type": "sport", "value": sport}])
+        display_title = f"{game['away'][0]} at {game['home'][0]}"
     if motorsport:
         classifications.extend([
             {"type": "sport", "value": motorsport["sport"]},
@@ -1358,6 +1379,7 @@ def ingest_payload(conn: sqlite3.Connection, categories: list[dict],
     """Normalize and atomically upsert the categories in this snapshot."""
     ensure_schema(conn)
     selected = set(config.category_ids)
+    team_fixtures = xtream_team_fixtures.load(conn, now or datetime.now(timezone.utc))
     partial_reconcile = reconciled_category_ids is not None
     reconciled = (
         {str(category_id) for category_id in reconciled_category_ids}
@@ -1403,7 +1425,8 @@ def ingest_payload(conn: sqlite3.Connection, categories: list[dict],
                     and not _usable_epg_title(stream)
                 )
                 normalized = normalize_stream(
-                    stream, category_id, category_names.get(category_id, "Xtream"), config, now
+                    stream, category_id, category_names.get(category_id, "Xtream"), config, now,
+                    team_fixtures=team_fixtures,
                 )
                 if normalized is None:
                     if placeholder_without_epg:

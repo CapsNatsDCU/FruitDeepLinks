@@ -746,6 +746,33 @@ class XtreamParsingTest(unittest.TestCase):
         self.assertIsNone(parse_start_from_name(
             name.replace("EDT", "XYZ"), "UTC", now=now, event_window_days=7))
 
+    def test_clock_only_pro_slot_requires_unique_fixture_and_correct_home_team(self):
+        from xtream_team_fixtures import ensure_schema as ensure_fixture_schema, load
+        now = datetime(2026, 12, 12, 15, tzinfo=timezone.utc)
+        game = {"id": "1", "away": ["Buffalo Bills", "Bills"], "home": ["Green Bay Packers", "Packers"],
+                "start": "2026-12-14T01:20:00+00:00"}
+        title = "NFL | 14 - SNF 8:20pm Bills at Packers"
+        def normalized(name=title, games=(game,), category="US| NFL PPV", **fields):
+            return normalize_stream(dict(name=name, stream_id="14", **fields), "597", category,
+                                    config(), now, team_fixtures={"NFL": games})
+        event = normalized()["event"]
+        self.assertEqual("2026-12-14T01:20:00Z", event["start_utc"])
+        self.assertEqual("Buffalo Bills at Green Bay Packers", event["title"])
+        self.assertEqual("NFL", json.loads(event["raw_attributes_json"])["league"])
+        for before, after in (("SNF", "MNF"), ("8:20", "8:30"), ("Bills at Packers", "Packers at Bills"),
+                              ("Bills", "Bills Replay")):
+            self.assertIsNone(normalized(title.replace(before, after)))
+        self.assertIsNone(normalized(category="US| NFL REPLAY"))
+        self.assertIsNone(normalized(games=[game, dict(game, id="2")]))
+        peacock = "US (Peacock 031) | Bills vs. Packers (2026-12-13 19:00:00)"
+        self.assertEqual(event["start_utc"], normalized(peacock)["event"]["start_utc"])
+        self.assertEqual("2026-12-14T00:30:00Z", normalized(peacock, epg_start="2026-12-14T00:30:00Z")["event"]["start_utc"])
+        with sqlite3.connect(":memory:") as conn:
+            ensure_fixture_schema(conn)
+            conn.execute("INSERT INTO xtream_team_fixture_cache VALUES(?,?,?)", ("NFL", now.isoformat(), json.dumps([game])))
+            self.assertEqual({"NFL": [game]}, load(conn, now))
+            self.assertEqual({}, load(conn, now + timedelta(days=2)))
+
     def test_yearless_dates_choose_previous_or_next_year_at_boundary(self):
         previous = parse_start_from_name(
             "NHL | 12/31 11pm Capitals at Rangers",

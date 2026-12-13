@@ -51,6 +51,10 @@ _DAZN_COMPETITIONS = {
     "division 1 - uae": "soccer",
 }
 _SEPARATOR = re.compile(r"\s+(at|@|vs\.?|v\.?)\s+", re.IGNORECASE)
+_COLLEGE_SLOT = re.compile(
+    r"NCAA(?P<division>[MW]):\s*(?P<programme>[^|:]+?)\s+@\s+"
+    r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+"
+    r"(?:0?[1-9]|1[0-2]):[0-5]\d\s*[AP]M\s*:\s*NCAAB\s+\d{1,3}", re.I)
 _FIXTURE_LABELS = {
     "ncaa men's basketball", "ncaa women's basketball", "hockey", "soccer", "volleyball",
     "nba", "nhl", "basketball", "swimming and diving", "spanish laliga", "spanish laliga 2",
@@ -105,7 +109,7 @@ class NumberedListing:
         elif self.broadcaster == "FloSports":
             if not self.repeated or self.label.casefold() not in _FLO_SPORTS:
                 return None
-        elif self.broadcaster != "DAZN" or not self.sport:
+        elif self.broadcaster not in {"DAZN", "NCAAB PPV"} or not self.sport:
             return None
         if re.search(r"\b(?:TBD|TBA|winner of|loser of|multiview|whiparound)\b", self.programme, re.I):
             return None
@@ -124,6 +128,10 @@ def is_dazn_support_programme(title: str) -> bool:
 @lru_cache(maxsize=2048)
 def numbered_listing(title: str) -> NumberedListing | None:
     title = title.strip()
+    college = _COLLEGE_SLOT.fullmatch(title)
+    if college:
+        label = "NCAA Men's Basketball" if college["division"].upper() == "M" else "NCAA Women's Basketball"
+        return NumberedListing("NCAAB PPV", label, college["programme"], False, "basketball")
     dazn = _DAZN_SLOT.fullmatch(title)
     if dazn:
         league = dazn["league"]

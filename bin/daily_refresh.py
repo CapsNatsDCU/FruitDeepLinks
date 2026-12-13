@@ -917,6 +917,9 @@ def main(argv=None):
         run_step("7-pl", total_steps, "Refreshing official Premier League fixtures for Peacock", [
             "python3", "premier_league.py", "--db", str(DB_PATH),
         ], allow_fail=True)
+        run_step("7-pro", total_steps, "Refreshing NFL, NHL and NBA fixture times", [
+            "python3", "xtream_team_fixtures.py", "--db", str(DB_PATH),
+        ], allow_fail=True)
         if args.canonical_ai_mode == "bounded":
             budget_fd, budget_path = tempfile.mkstemp(prefix="fruit-xtream-ai-", suffix=".json")
             os.close(budget_fd)

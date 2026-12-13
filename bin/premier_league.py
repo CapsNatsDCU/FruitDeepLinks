@@ -124,7 +124,7 @@ def peacock_fixture(conn: sqlite3.Connection, title: str, start: datetime | None
     matches = []
     for row in conn.execute(
         "SELECT fixture_id,kickoff_utc,home,away FROM premier_league_fixtures WHERE kickoff_utc BETWEEN ? AND ?",
-        (start.isoformat(), (start + timedelta(minutes=30)).isoformat()),
+        (start.replace(second=0, microsecond=0).isoformat(), (start + timedelta(minutes=30)).isoformat()),
     ):
         fixture = Fixture(*row)
         if clubs == {club_identity(fixture.home), club_identity(fixture.away)}:

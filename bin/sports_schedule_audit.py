@@ -17,6 +17,7 @@ import sqlite3
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Mapping
+from zoneinfo import ZoneInfo
 
 import requests
 from sports_metadata import _context_from_text, normalize_sport
@@ -70,6 +71,10 @@ LEAGUES: tuple[LeagueSpec, ...] = (
                aliases=("IndyCar", "IRL")),
     LeagueSpec("ncaa-fbs", "NCAA FBS", "American football", "espn", espn_sport="football", espn_league="college-football",
                aliases=("NCAA Division I Football Bowl Subdivision", "College Football", "NCAAF")),
+    LeagueSpec("ncaa-mbb", "NCAA Men's Basketball", "Basketball", "espn", espn_sport="basketball",
+               espn_league="mens-college-basketball", aliases=("NCAAM",)),
+    LeagueSpec("ncaa-wbb", "NCAA Women's Basketball", "Basketball", "espn", espn_sport="basketball",
+               espn_league="womens-college-basketball", aliases=("NCAAW",)),
     LeagueSpec("ufl", "UFL", "American football", "espn", espn_sport="football", espn_league="ufl",
                aliases=("United Football League",)),
 )
@@ -347,7 +352,14 @@ def refresh(conn: sqlite3.Connection, *, days: int = DEFAULT_DAYS,
             # hit the 1000-event cap before reaching today's games, while
             # date-range requests currently return 400. Fetch each month
             # in our bounded window and merge only after every request succeeds.
-            if spec.key in {"formula-1", "nascar-cup", "indycar", "ufl"}:
+            college = spec.key in {"ncaa-fbs", "ncaa-mbb", "ncaa-wbb"}
+            if college:
+                eastern = ZoneInfo("America/New_York")
+                first = window_start.astimezone(eastern).date()
+                last_day = window_end.astimezone(eastern).date()
+                dates = [(first + timedelta(days=i)).strftime("%Y%m%d")
+                         for i in range((last_day - first).days + 1)]
+            elif spec.key in {"formula-1", "nascar-cup", "indycar", "ufl"}:
                 dates = [str(year) for year in range(window_start.year, window_end.year + 1)]
             else:
                 month = window_start.replace(day=1)
@@ -359,8 +371,9 @@ def refresh(conn: sqlite3.Connection, *, days: int = DEFAULT_DAYS,
             error = None
             for date in dates:
                 params = {"dates": date, "limit": 1000}
-                if spec.key == "ncaa-fbs":
-                    params["groups"] = 80
+                if college:
+                    params.update(groups=80 if spec.key == "ncaa-fbs" else 50,
+                                  limit=100 if spec.key == "ncaa-fbs" else 200)
                 status_code, payload = _get_json(getter, url, params=params, timeout=timeout,
                                                 user_agent="curl/8.7.1")
                 rows = payload.get("events")
@@ -368,13 +381,15 @@ def refresh(conn: sqlite3.Connection, *, days: int = DEFAULT_DAYS,
                     error = f"http_{status_code}"
                 elif not isinstance(rows, list):
                     error = "invalid_response"
-                elif len(rows) >= (25 if spec.key == "ncaa-fbs" else 1000):
-                    # NCAA's public scoreboard currently caps at 25 even
-                    # when asked for 1000. Do not claim a complete schedule.
+                elif len(rows) >= params["limit"]:
                     error = "response_limit_reached"
                 if error:
                     break
-                for event in parse_espn_events(spec, payload):
+                parsed = parse_espn_events(spec, payload)
+                if college and len(parsed) != len(rows):
+                    error = "invalid_response"
+                    break
+                for event in parsed:
                     collected[event["id"]] = event
             if error:
                 _set_league_state(conn, spec, status="failed", now_text=now_text, error=error)
@@ -624,6 +639,10 @@ def snapshot(conn: sqlite3.Connection, *, days: int = DEFAULT_DAYS, now: datetim
                                 if (start := _parse_utc(event.get("start_utc"))) is not None),
                                key=lambda item: item[0])
     imported_starts = [start for start, _ in imported_by_start]
+    canonical_by_start = sorted(((start, event) for event in canonical
+                                 if (start := _parse_utc(event.get("start_utc"))) is not None),
+                                key=lambda item: item[0])
+    canonical_starts = [start for start, _ in canonical_by_start]
     import_horizons: dict[str, dict[str, Any]] = {}
     for start, event in imported_by_start:
         if start < current or start > end:
@@ -653,7 +672,9 @@ def snapshot(conn: sqlite3.Connection, *, days: int = DEFAULT_DAYS, now: datetim
         reference_start = _parse_utc(reference["start_utc"])
         reference_participants = json.loads(reference.get("participants_json") or "[]")
         candidates = []
-        for event in canonical:
+        first = bisect.bisect_left(canonical_starts, reference_start - timedelta(hours=2)) if reference_start else 0
+        last = bisect.bisect_right(canonical_starts, reference_start + timedelta(hours=2)) if reference_start else 0
+        for canonical_start, event in canonical_by_start[first:last]:
             if event.get("sport_name") and normalize_sport(event["sport_name"]) != normalize_sport(spec.sport):
                 continue
             league_matches = _normalize(event.get("league_name")) in _league_aliases(spec)
@@ -662,9 +683,6 @@ def snapshot(conn: sqlite3.Connection, *, days: int = DEFAULT_DAYS, now: datetim
                               and _nhl_short_participant_match(
                                   reference_participants, participants.get(event["id"], [])))
             if not league_matches and not nickname_match:
-                continue
-            canonical_start = _parse_utc(event.get("start_utc"))
-            if not reference_start or not canonical_start or abs((canonical_start - reference_start).total_seconds()) > 7200:
                 continue
             if spec.sport == "Motorsport":
                 expected = _normalize(reference.get("title"))

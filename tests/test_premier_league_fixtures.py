@@ -91,9 +91,10 @@ class PremierLeagueFixtureTests(unittest.TestCase):
 
     def test_rejects_ambiguous_pairs_outside_window_and_missing_streams(self):
         self.refresh(self.fixture, self.other)
+        self.assertIsNotNone(peacock_fixture(self.conn, self.title, self.kickoff + timedelta(seconds=5), "xtream:5"))
         for title, start in (
             (self.title, self.start - timedelta(seconds=1)),
-            (self.title, self.kickoff + timedelta(seconds=1)),
+            (self.title, self.kickoff + timedelta(minutes=1)),
             (self.title.replace("Ipswich Town", "Chelsea"), self.start),
             (self.title.replace("Peacock", "ESPN+"), self.start),
             (self.title.replace("Leeds United v.", "Replay: Leeds United v."), self.start),
